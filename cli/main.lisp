@@ -16,12 +16,13 @@
 Commands:
   parse [options] FILE     Print the syntax tree of FILE
   query [options] FILE     Run a query on FILE and print its captures
+  highlight [options] FILE Print FILE with syntax highlighting
   languages                List the grammars that can be loaded
   help                     Show this message
 
 FILE may be - to read standard input (then --language is required).
 
-Options for parse and query:
+Options for parse, query and highlight:
   -l, --language NAME      Grammar to use (default: from the file extension)
   -L, --libdir DIR         Also look for grammar libraries in DIR
 
@@ -34,8 +35,15 @@ Options for query:
   -q, --query PATTERN      The query, as a string
   -f, --query-file PATH    Read the query from a file
 
+Options for highlight:
+  -Q, --queries DIR        Also look for query files in DIR/LANGUAGE/
+      --html               Write HTML instead of colouring for a terminal
+
 Grammars are shared libraries named libtree-sitter-NAME, searched for in the
 directories of TREE_SITTER_LIBDIR and in the usual library directories.
+Highlighting needs the grammar's highlights.scm, searched for in the
+directories of TREE_SITTER_QUERY_DIR and in share/tree-sitter/queries next to
+the library directories.
 
 Exit status: 0 on success, 1 if the source has syntax errors, 2 on failure.
 ")
@@ -59,6 +67,8 @@ Exit status: 0 on success, 1 if the source has syntax errors, 2 on failure.
     ("--sexp" "-s" :sexp nil)
     ("--query" "-q" :query t)
     ("--query-file" "-f" :query-file t)
+    ("--queries" "-Q" :queries t)
+    ("--html" nil :html nil)
     ("--help" "-h" :help nil)))
 
 (defun parse-arguments (arguments)
@@ -73,7 +83,7 @@ arguments.  Accepts -x VALUE, --long VALUE and --long=VALUE."
                     (name (if equals (subseq argument 0 equals) argument))
                     (spec (find-if (lambda (spec)
                                      (or (string= name (first spec))
-                                         (string= name (second spec))))
+                                         (equal name (second spec))))
                                    *options*)))
                (cond ((string= argument "--")
                       (setf positional (append (reverse arguments) positional)
@@ -248,6 +258,22 @@ number of errors."
                     (one-line (ts:node-text node))))))
       0)))
 
+(defun command-highlight (options positional)
+  (when (getf options :queries)
+    (push (getf options :queries) ts:*query-directories*))
+  (let* ((tree (parse-input options positional))
+         (language (ts:tree-language tree))
+         (highlighter (or (ts:find-highlighter (ts:language-name language))
+                          ;; Report where the query file was looked for.
+                          (ts:load-highlighter language))))
+    (cond ((getf options :html)
+           (write-string "<pre class=\"ts-highlight\">")
+           (ts:write-highlighted-html highlighter tree)
+           (format t "</pre>~%"))
+          (t
+           (ts:write-highlighted-ansi highlighter tree)))
+    0))
+
 (defun command-languages (options positional)
   (when positional
     (usage-error "The languages command takes no arguments."))
@@ -277,6 +303,7 @@ status."
                  (if (or command (getf options :help)) 0 2))
                 ((string= command "parse") (command-parse options positional))
                 ((string= command "query") (command-query options positional))
+                ((string= command "highlight") (command-highlight options positional))
                 ((string= command "languages") (command-languages options positional))
                 (t (usage-error "Unknown command: ~A" command)))))
     (usage-error (e)

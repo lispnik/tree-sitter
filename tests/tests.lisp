@@ -1698,3 +1698,527 @@ print(v)
       (is (equal '("cde" "f") (texts "((identifier) @id (#is-not? length \"2\"))")))
       (is (equal '("ab" "cde" "f") (texts "((identifier) @id (#is? undecided))")))
       (is (equal '("ab" "cde" "f") (texts "((identifier) @id (#is-not? undecided))"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Highlighting
+
+(defvar *ruby*
+  (handler-case (ts:load-language "ruby")
+    (ts:language-not-found () nil)))
+
+(defun span-list (spans &optional source)
+  "SPANS as lists of start, end and name, or of text and name given SOURCE."
+  (mapcar (lambda (span)
+            (if source
+                (list (subseq source (ts:span-start-byte span) (ts:span-end-byte span))
+                      (ts:span-name span))
+                (list (ts:span-start-byte span) (ts:span-end-byte span)
+                      (ts:span-name span))))
+          spans))
+
+(defun highlight (highlights source &rest options)
+  "Highlight the ASCII string SOURCE and describe the spans by their text."
+  (span-list (apply #'ts:highlight-string
+                    (if (typep highlights 'ts:highlighter)
+                        highlights
+                        (ts:make-highlighter *python* :highlights highlights))
+                    source options)
+             source))
+
+(python-test highlight-spans
+  (let* ((highlighter (ts:make-highlighter
+                       *python* :highlights "(integer) @number (comment) @comment
+                                             \"def\" @keyword"))
+         (source (format nil "def f():~%    return 12  # twelve~%")))
+    (is (eq *python* (ts:highlighter-language highlighter)))
+    (is (typep (ts:highlighter-highlights highlighter) 'ts:query))
+    (is (null (ts:highlighter-locals highlighter)))
+    (is (null (ts:highlighter-injections highlighter)))
+    (multiple-value-bind (spans tree) (ts:highlight-string highlighter source)
+      (is (typep tree 'ts:tree))
+      (is (every #'ts:highlight-span-p spans))
+      (is (equal '((0 3 "keyword") (20 22 "number") (24 32 "comment"))
+                 (span-list spans)))
+      (is (every (lambda (span) (string= "python" (ts:span-language span))) spans))
+      ;; A tree or a node will do.
+      (is (equal (span-list spans)
+                 (span-list (ts:highlight-tree highlighter tree))))
+      (is (equal '((20 22 "number"))
+                 (span-list (ts:highlight-tree
+                             highlighter
+                             (find-node (ts:tree-root-node tree) "return_statement"))))))
+    (signals error (ts:make-highlighter *python*))
+    (signals ts:query-syntax-error
+      (ts:make-highlighter *python* :highlights "(nope) @x"))))
+
+(python-test highlight-nesting-and-precedence
+  ;; An inner node shows through the node around it.
+  (is (equal '(("'a" "string") ("\\n" "escape") ("b'" "string"))
+             (highlight "(string) @string (escape_sequence) @escape" "x = 'a\\nb'")))
+  ;; The order of the patterns does not matter for nested nodes ...
+  (is (equal '(("'a" "string") ("\\n" "escape") ("b'" "string"))
+             (highlight "(escape_sequence) @escape (string) @string" "x = 'a\\nb'")))
+  ;; ... but for one node the last pattern to match wins.
+  (is (equal '(("f" "function") ("x" "variable"))
+             (highlight "(identifier) @variable
+                         (call function: (identifier) @function)"
+                        "f(x)")))
+  (is (equal '(("f" "variable") ("x" "variable"))
+             (highlight "(call function: (identifier) @function)
+                         (identifier) @variable"
+                        "f(x)")))
+  ;; Predicates narrow a pattern down.
+  (is (equal '(("print" "function.builtin") ("f" "function"))
+             (highlight "(call function: (identifier) @function)
+                         ((call function: (identifier) @function.builtin)
+                          (#eq? @function.builtin \"print\"))"
+                        "print(f())")))
+  ;; Neighbours with the same highlight are joined; private captures and the
+  ;; captures of other kinds of query are not highlights.
+  (is (equal '(("()" "punctuation")) (highlight "[\"(\" \")\"] @punctuation" "f()")))
+  (is (null (highlight "(identifier) @_private (integer) @local.reference
+                        (string) @injection.content"
+                       "x = 1 + 'a'")))
+  (is (null (highlight "(integer) @number" ""))))
+
+(python-test highlight-range
+  (let* ((highlighter (ts:make-highlighter *python* :highlights "(identifier) @id
+                                                                (string) @string"))
+         (source "aa = bb + 'a long string' + cc")
+         (tree (ts:parse-string *python* source)))
+    (is (equal '((0 2 "id") (5 7 "id") (10 25 "string") (28 30 "id"))
+               (span-list (ts:highlight-tree highlighter tree))))
+    ;; Spans are clipped to the range asked for.
+    (is (equal '((6 7 "id") (10 14 "string"))
+               (span-list (ts:highlight-tree highlighter tree
+                                             :start-byte 6 :end-byte 14))))
+    (is (equal '((28 30 "id"))
+               (span-list (ts:highlight-tree highlighter tree :start-byte 26))))
+    (is (null (ts:highlight-tree highlighter tree :start-byte 7 :end-byte 10)))))
+
+(python-test highlight-locals
+  (let* ((source (format nil "def f(a):~%    b = a~%    return a + b + c~%"))
+         (highlights "(identifier) @variable
+                      (parameters (identifier) @variable.parameter)
+                      ((identifier) @variable.global (#is-not? local))")
+         (plain (ts:make-highlighter *python* :highlights highlights))
+         (aware (ts:make-highlighter *python* :highlights highlights
+                                              :locals *locals-query*)))
+    (is (typep (ts:highlighter-locals aware) 'ts:query))
+    ;; Without a locals query nothing is known to be local.
+    (is (equal '(("f" "variable.global") ("a" "variable.global")
+                 ("b" "variable.global") ("a" "variable.global")
+                 ("a" "variable.global") ("b" "variable.global")
+                 ("c" "variable.global"))
+               (highlight plain source)))
+    ;; With one, uses of the parameter look like the parameter, the local
+    ;; keeps its own highlight, and only the rest is global.
+    (is (equal '(("f" "variable.global") ("a" "variable.parameter")
+                 ("b" "variable") ("a" "variable.parameter")
+                 ("a" "variable.parameter") ("b" "variable")
+                 ("c" "variable.global"))
+               (highlight aware source)))
+    ;; A use is highlighted like its definition even when only the use is
+    ;; in the part asked for.
+    (is (equal '(("a" "variable.parameter") ("b" "variable") ("c" "variable.global"))
+               (highlight aware source :start-byte 24)))
+    ;; *LOCALS* is not left bound afterwards.
+    (is (null ts:*locals*))))
+
+(defparameter *ruby-in-python*
+  "((call function: (identifier) @_name
+          arguments: (argument_list (string (string_content) @injection.content)))
+    (#eq? @_name \"ruby\")
+    (#set! injection.language \"ruby\"))")
+
+(defun ruby-highlighter ()
+  (ts:make-highlighter *ruby* :highlights "(integer) @number (identifier) @function
+                                           (string) @string"))
+
+(defun ruby-finder (&optional (highlighter (ruby-highlighter)))
+  (lambda (name) (and (string= name "ruby") highlighter)))
+
+(python-test highlight-injection
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      (let* ((highlighter (ts:make-highlighter
+                           *python* :highlights "(string) @string (integer) @number"
+                                    :injections *ruby-in-python*))
+             (source "ruby('puts 1 + 2'); other('puts 3'); x = 4"))
+        (is (typep (ts:highlighter-injections highlighter) 'ts:query))
+        ;; The Ruby code is highlighted as Ruby, on top of the Python string.
+        (let ((spans (ts:highlight-string highlighter source
+                                          :injections (ruby-finder))))
+          (is (equal '(("'" "string") ("puts" "function") (" " "string")
+                       ("1" "number") (" + " "string") ("2" "number") ("'" "string")
+                       ("'puts 3'" "string") ("4" "number"))
+                     (span-list spans source)))
+          (is (equal '("python" "ruby" "python" "ruby" "python" "ruby" "python"
+                       "python" "python")
+                     (mapcar #'ts:span-language spans))))
+        ;; Injections can be turned off, or the language may be unknown.
+        (is (equal '(("'puts 1 + 2'" "string") ("'puts 3'" "string") ("4" "number"))
+                   (highlight highlighter source :injections nil)))
+        (is (equal '(("'puts 1 + 2'" "string") ("'puts 3'" "string") ("4" "number"))
+                   (highlight highlighter source :injections (constantly nil))))
+        ;; A range still works.
+        (is (equal '((6 10 "function") (10 11 "string") (11 12 "number"))
+                   (span-list (ts:highlight-string highlighter source
+                                                   :injections (ruby-finder)
+                                                   :start-byte 6 :end-byte 12)))))))
+
+(python-test highlight-injection-language-capture
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      ;; The language is named by the text of a node: run(\"ruby\", \"code\").
+      (let ((highlighter
+              (ts:make-highlighter
+               *python*
+               :highlights "(string) @string"
+               :injections "(call arguments: (argument_list
+                              . (string (string_content) @injection.language)
+                              (string (string_content) @injection.content)))")))
+        (is (equal '(("'ruby'" "string") ("'" "string") ("1" "number") ("'" "string")
+                     ("'nolang'" "string") ("'2'" "string"))
+                   (highlight highlighter "run('ruby', '1'); run('nolang', '2')"
+                              :injections (ruby-finder)))))))
+
+(python-test highlight-injection-self-and-combined
+  ;; Python inside a Python string, by injection.self; the nested string is
+  ;; itself subject to injection, which the depth limit brings to an end.
+  (let ((highlighter
+          (ts:make-highlighter
+           *python*
+           :highlights "(integer) @number (string) @string"
+           :injections "((call function: (identifier) @_f
+                               arguments: (argument_list
+                                           (string (string_content) @injection.content)))
+                         (#eq? @_f \"py\") (#set! injection.self))")))
+    (is (equal '(("'" "string") ("1" "number") (" + " "string") ("2" "number")
+                 ("'" "string") ("3" "number"))
+               (highlight highlighter "py('1 + 2'); 3")))
+    (let ((ts:*injection-depth-limit* 0))
+      (is (equal '(("'1 + 2'" "string") ("3" "number"))
+                 (highlight highlighter "py('1 + 2'); 3")))))
+  ;; injection.combined parses every match of a pattern as one document, so
+  ;; a construct may be spread over several pieces.
+  (flet ((highlighter (combined)
+           (ts:make-highlighter
+            *python*
+            :highlights "(list (integer) @number)"
+            :injections (format nil "((call function: (identifier) @_f
+                                            arguments: (argument_list
+                                                        (string (string_content)
+                                                                @injection.content)))
+                                      (#eq? @_f \"py\") (#set! injection.self)~:[~; (#set! injection.combined)~])"
+                                combined))))
+    (let ((source "py('[1,'); py('2]')"))
+      (is (equal '(("1" "number") ("2" "number"))
+                 (highlight (highlighter t) source)))
+      ;; Apart, neither piece is a list.
+      (is (null (highlight (highlighter nil) source))))))
+
+(python-test highlight-rendering
+  (let* ((highlighter (ts:make-highlighter
+                       *python* :highlights "(integer) @number (comment) @comment
+                                             (identifier) @variable
+                                             (call function: (identifier) @function.method)
+                                             (string) @string"))
+         (source (format nil "f(1, x)  # <&>~%s = \"é\"~%"))
+         (tree (ts:parse-string *python* source))
+         (escape (code-char 27)))
+    ;; Every piece of the text is passed on, in order.
+    (let ((pieces '()))
+      (ts:map-highlighted-text (lambda (text span)
+                                 (push (cons text (and span (ts:span-name span)))
+                                       pieces))
+                               highlighter tree)
+      (is (string= source (apply #'concatenate 'string
+                                 (mapcar #'car (reverse pieces)))))
+      (is (equal '(("f" . "function.method") ("(" . nil) ("1" . "number") (", " . nil))
+                 (subseq (reverse pieces) 0 4))))
+    ;; For a terminal.  function.method falls back on the style of function;
+    ;; variable has no style and is left plain.
+    (is (string= (format nil "~C[34mf~C[0m(~C[33m1~C[0m, x)  ~C[90m# <&>~C[0m~%s = ~C[32m\"é\"~C[0m~%"
+                         escape escape escape escape escape escape escape escape)
+                 (with-output-to-string (stream)
+                   (ts:write-highlighted-ansi highlighter tree :stream stream))))
+    (is (string= (format nil "f(~C[1m1~C[0m, x)  # <&>~%s = \"é\"~%" escape escape)
+                 (with-output-to-string (stream)
+                   (ts:write-highlighted-ansi highlighter tree :stream stream
+                                              :theme '(("number" . "1"))))))
+    ;; As HTML.
+    (is (string= (format nil "<span class=\"ts-function-method\">f</span>(~
+                              <span class=\"ts-number\">1</span>, ~
+                              <span class=\"ts-variable\">x</span>)  ~
+                              <span class=\"ts-comment\"># &lt;&amp;&gt;</span>~%~
+                              <span class=\"ts-variable\">s</span> = ~
+                              <span class=\"ts-string\">&quot;é&quot;</span>~%")
+                 (with-output-to-string (stream)
+                   (ts:write-highlighted-html highlighter tree :stream stream))))
+    (is (string= "<span class=\"hl-number\">1</span>"
+                 (with-output-to-string (stream)
+                   (ts:write-highlighted-html highlighter tree :stream stream
+                                              :class-prefix "hl-"
+                                              :start-byte 2 :end-byte 3))))
+    ;; Text in another encoding is decoded for output.
+    (let ((wide (ts:parse-string *python* source :encoding :utf-16le)))
+      (is (string= (with-output-to-string (stream)
+                     (ts:write-highlighted-html highlighter tree :stream stream))
+                   (with-output-to-string (stream)
+                     (ts:write-highlighted-html highlighter wide :stream stream)))))
+    ;; The text is needed.
+    (let ((bare (ts:parse-input *python* (chunk-reader source 100))))
+      (signals ts:missing-source
+        (ts:write-highlighted-ansi highlighter bare :stream (make-broadcast-stream))))))
+
+(python-test highlighter-files
+  (uiop:with-temporary-file (:pathname marker)
+    (let* ((root (uiop:ensure-directory-pathname
+                  (format nil "~A-queries" (uiop:native-namestring marker))))
+           (directory (merge-pathnames "python/" root)))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (flet ((write-query (name text)
+                    (with-open-file (stream (merge-pathnames name directory)
+                                            :direction :output :if-exists :supersede)
+                      (write-string text stream))))
+             ;; No highlights.scm yet.
+             (signals ts:highlighter-not-found
+               (ts:load-highlighter *python* :directory directory))
+             (write-query "highlights.scm" "(integer) @number")
+             (let ((highlighter (ts:load-highlighter "python" :directory directory)))
+               (is (null (ts:highlighter-locals highlighter)))
+               (is (equal '(("1" "number")) (highlight highlighter "x = 1"))))
+             (write-query "locals.scm" *locals-query*)
+             (write-query "injections.scm" *ruby-in-python*)
+             (let ((highlighter (ts:load-highlighter *python* :directory directory)))
+               (is (typep (ts:highlighter-locals highlighter) 'ts:query))
+               (is (typep (ts:highlighter-injections highlighter) 'ts:query)))
+             ;; Found by language name through the query directories.
+             (let ((ts:*query-directories* (list root)))
+               (is (equal '(("1" "number"))
+                          (highlight (ts:load-highlighter "python") "x = 1")))))
+        (uiop:delete-directory-tree root :validate t))))
+  (signals ts:highlighter-not-found
+    (ts:load-highlighter *python* :directory "/nonexistent-queries/"))
+  ;; The registry.
+  (let ((ts::*highlighters* (make-hash-table :test 'equal))
+        (highlighter (ts:make-highlighter *python* :highlights "(integer) @number")))
+    (is (eq highlighter (ts:register-highlighter highlighter)))
+    (is (eq highlighter (ts:find-highlighter "python")))
+    (is (eq highlighter (ts:find-highlighter :python)))
+    (ts:register-highlighter highlighter "py")
+    (is (eq highlighter (ts:find-highlighter "py")))
+    (is (null (ts:find-highlighter "surely-no-such-language")))))
+
+;;; Updating highlights after an edit
+
+(defun python-query-directory ()
+  "A directory with a highlights.scm for Python: the installed one if there
+is one, and otherwise one made for the purpose."
+  (or (loop for root in (ts::query-directories)
+            for directory = (merge-pathnames "python/" root)
+            when (probe-file (merge-pathnames "highlights.scm" directory))
+              return directory)
+      (let ((directory (merge-pathnames "cl-tree-sitter-test-queries/python/"
+                                        (uiop:temporary-directory))))
+        (ensure-directories-exist directory)
+        (with-open-file (stream (merge-pathnames "highlights.scm" directory)
+                                :direction :output :if-exists :supersede)
+          (write-string "(identifier) @variable (string) @string (comment) @comment
+                         (integer) @number \"def\" @keyword
+                         (call function: (identifier) @function)" stream))
+        directory)))
+
+(defun edit-source (source position delete insert)
+  "SOURCE (ASCII) with DELETE characters at POSITION replaced by INSERT, and
+the INPUT-EDIT that describes the change."
+  (let ((new (concatenate 'string (subseq source 0 position) insert
+                          (subseq source (+ position delete)))))
+    (values new
+            (ts:make-input-edit
+             :start-byte position
+             :old-end-byte (+ position delete)
+             :new-end-byte (+ position (length insert))
+             :start-point (ts:byte-offset-point source position)
+             :old-end-point (ts:byte-offset-point source (+ position delete))
+             :new-end-point (ts:byte-offset-point new (+ position (length insert)))))))
+
+(defun check-updates (highlighter source edits &rest options)
+  "Apply EDITS, each a list of position, deletion count and insertion, to
+SOURCE one after another, updating the highlights each time and comparing
+them with highlighting from scratch.  Returns the stretches highlighted
+afresh as a list of (start end document-length)."
+  (let* ((tree (ts:parse-string (ts:highlighter-language highlighter) source))
+         (spans (apply #'ts:highlight-tree highlighter tree options))
+         (stretches '()))
+    (loop for (position delete insert) in edits
+          do (multiple-value-bind (new-source edit)
+                 (edit-source source position delete insert)
+               (ts:tree-edit tree edit)
+               (let ((new-tree (ts:parse-string (ts:highlighter-language highlighter)
+                                                new-source :old-tree tree)))
+                 (multiple-value-bind (new-spans start end)
+                     (apply #'ts:update-highlights highlighter spans tree new-tree
+                            edit options)
+                   (is (equal (span-list (apply #'ts:highlight-tree highlighter
+                                                new-tree options))
+                              (span-list new-spans))
+                       "After replacing ~D at ~D with ~S in ~S" delete position
+                       insert source)
+                   (is (equal (mapcar #'ts:span-language
+                                      (apply #'ts:highlight-tree highlighter
+                                             new-tree options))
+                              (mapcar #'ts:span-language new-spans)))
+                   (push (list start end (length new-source)) stretches)
+                   (setf source new-source tree new-tree spans new-spans)))))
+    (nreverse stretches)))
+
+(defparameter *update-source*
+  (format nil "import os~%~
+               def first(a, b):~%    return a + b  # sum~%~
+               def second(c):~%    s = 'text'~%    return len(s) + c~%~
+               x = first(1, 2)~%y = second(x)~%print(x, y)~%"))
+
+(defparameter *update-edits*
+  '((0 0 "# top")                       ; a comment in front of everything
+    (5 0 #.(string #\Newline))          ; which becomes a line of its own
+    (20 5 "one")                        ; rename: first -> one
+    (40 0 "1 + ")                       ; grow an expression
+    (40 4 "")                           ; and take it back
+    (75 1 "\"")                         ; unbalance a string
+    (80 1 "\"")                         ; and balance it again
+    (60 0 "'")                          ; open a string that swallows a line
+    (60 1 "")
+    (95 0 "(")                          ; a syntax error
+    (95 1 "")
+    (30 60 "")                          ; delete most of both functions
+    (0 6 "")                            ; delete the comment
+    (10 0 "def third():
+    pass
+")))
+
+(python-test update-highlights
+  (let* ((highlighter (ts:load-highlighter *python*
+                                           :directory (python-query-directory)))
+         (stretches (check-updates highlighter *update-source* *update-edits*)))
+    ;; Small edits leave most of the document alone.
+    (destructuring-bind (start end length) (first stretches)
+      (is (= 0 start))
+      (is (< end (floor length 4))))
+    (destructuring-bind (start end length) (third stretches)
+      (is (< 0 start))
+      (is (< (- end start) (floor length 4)))))
+  ;; Nested highlights and predicates.
+  (check-updates (ts:make-highlighter
+                  *python*
+                  :highlights "(string) @string (escape_sequence) @escape
+                               (identifier) @variable
+                               ((identifier) @constant (#match? @constant \"^[A-Z]+$\"))
+                               (call function: (identifier) @function)")
+                 "name = f('a\\nb', OTHER)"
+                 '((0 4 "NAME") (0 4 "Name") (11 2 "") (9 0 "\\t") (22 0 "S")
+                   (7 1 "g") (7 0 "x = ") (0 0 "  "))))
+
+(python-test update-highlights-edge-cases
+  (let ((highlighter (ts:make-highlighter *python* :highlights "(integer) @number
+                                                               (identifier) @id")))
+    ;; From and to nothing, and edits at the very ends.
+    (check-updates highlighter "" '((0 0 "x = 1") (5 0 "2") (0 1 "yy") (0 7 "")))
+    ;; Several edits at once.
+    (let* ((source "a = 1; b = 2; c = 3")
+           (tree (ts:parse-string *python* source))
+           (spans (ts:highlight-tree highlighter tree))
+           (edits '()))
+      (dolist (change '((14 0 "long") (0 1 "aaa") (9 1 "bbb")))
+        (multiple-value-bind (new edit) (apply #'edit-source source change)
+          (ts:tree-edit tree edit)
+          (push edit edits)
+          (setf source new)))
+      (is (string= "aaa = 1; bbb = 2; longc = 3" source))
+      (let ((new-tree (ts:parse-string *python* source :old-tree tree)))
+        (multiple-value-bind (new-spans start end)
+            (ts:update-highlights highlighter spans tree new-tree (reverse edits))
+          (is (equal (span-list (ts:highlight-tree highlighter new-tree))
+                     (span-list new-spans)))
+          (is (= 0 start))
+          (is (<= 22 end (length source)))
+          ;; Spans before the change are the same objects.
+          (is (not (eq (first spans) (first new-spans)))))))
+    ;; An unchanged prefix is shared with the old list.
+    (let* ((source "a = 1; b = 2; c = 3")
+           (tree (ts:parse-string *python* source))
+           (spans (ts:highlight-tree highlighter tree)))
+      (multiple-value-bind (new edit) (edit-source source 18 1 "42")
+        (ts:tree-edit tree edit)
+        (let ((new-spans (ts:update-highlights
+                          highlighter spans tree
+                          (ts:parse-string *python* new :old-tree tree) edit)))
+          (is (eq (first spans) (first new-spans)))
+          (is (eq (fourth spans) (fourth new-spans)))
+          (is (equal '(18 20 "number") (first (last (span-list new-spans))))))))))
+
+(python-test update-highlights-locals
+  (let ((highlighter (ts:make-highlighter
+                      *python*
+                      :highlights "(identifier) @variable
+                                   (parameters (identifier) @variable.parameter)
+                                   ((identifier) @variable.global (#is-not? local))"
+                      :locals *locals-query*)))
+    ;; Renaming a parameter changes the highlight of every use after it.
+    (let ((stretches
+            (check-updates highlighter
+                           (format nil "n = 1~%def f(a):~%    b = a~%    return a + b + n~%print(a, n)~%")
+                           '((12 1 "z") (12 1 "a") (0 1 "m") (0 1 "n")
+                             (20 5 "") (6 0 "q = 2
+")))))
+      ;; With locals, everything from the change on is highlighted again.
+      (destructuring-bind (start end length) (first stretches)
+        (is (<= start 12))
+        (is (= end length))))))
+
+(python-test update-highlights-injections
+  (let ((self (ts:make-highlighter
+               *python*
+               :highlights "(integer) @number (string) @string"
+               :injections "((call function: (identifier) @_f
+                                   arguments: (argument_list
+                                               (string (string_content) @injection.content)))
+                             (#eq? @_f \"py\") (#set! injection.self))")))
+    ;; An edit inside injected text may change all of it.
+    (let ((stretches (check-updates self "a = 1; py('1 + 2 + 3'); b = 4"
+                                    '((16 0 " + [4") (22 0 "]") (11 0 "\"") (11 1 "")
+                                      (7 2 "no") (7 2 "py") (0 0 "c = 5; ")))))
+      (destructuring-bind (start end length) (first stretches)
+        (declare (ignore length))
+        (is (<= start 11))
+        (is (>= end 25))))
+    ;; The same with injections left out.
+    (check-updates self "a = 1; py('1 + 2 + 3'); b = 4"
+                   '((16 0 " + [4") (7 2 "no") (7 2 "py"))
+                   :injections nil))
+  ;; The pieces of a combined injection are highlighted together.
+  (let ((combined (ts:make-highlighter
+                   *python*
+                   :highlights "(list (integer) @number)"
+                   :injections "((call function: (identifier) @_f
+                                       arguments: (argument_list
+                                                   (string (string_content)
+                                                           @injection.content)))
+                                 (#eq? @_f \"py\") (#set! injection.self)
+                                 (#set! injection.combined))")))
+    (check-updates combined "py('[1,'); x = 0; py('2]')"
+                   '((22 1 "") (22 0 "]") (5 1 "") (5 0 "9") (11 0 "y = 1; "))))
+  ;; A combined injection is whole even when only part of it is asked for.
+  (let ((combined (ts:make-highlighter
+                   *python*
+                   :highlights "(list (integer) @number)"
+                   :injections "((call function: (identifier) @_f
+                                       arguments: (argument_list
+                                                   (string (string_content)
+                                                           @injection.content)))
+                                 (#eq? @_f \"py\") (#set! injection.self)
+                                 (#set! injection.combined))")))
+    (is (equal '(("2" "number"))
+               (highlight combined "py('[1,'); x = 0; py('2]')" :start-byte 12)))))

@@ -17,7 +17,8 @@
                (:file "parser")
                (:file "cursor")
                (:file "query")
-               (:file "locals"))
+               (:file "locals")
+               (:file "highlight"))
   :in-order-to ((test-op (test-op "tree-sitter/tests"))))
 
 (defsystem "tree-sitter/tests"

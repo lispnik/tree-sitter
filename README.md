@@ -63,6 +63,7 @@ The main entry points:
 | Queries   | `make-query`, `query-matches`, `query-captures`, `do-query-matches`, `define-predicate`, `make-query-cursor` |
 | Lookahead | `lookahead-symbol-names`, `make-lookahead-iterator`, `language-next-state` |
 | Locals    | `analyze-locals`, `node-local-definition`, `node-local-p`, `node-local-scope`, `definition-references` |
+| Highlight | `load-highlighter`, `make-highlighter`, `highlight-tree`, `highlight-string`, `update-highlights`, `write-highlighted-ansi`, `write-highlighted-html` |
 
 Every exported function has a docstring. The raw C API is available in the
 package `tree-sitter/ffi`, where `ts_node_child` is `ts-node-child`.
@@ -200,6 +201,78 @@ only the identifiers that are not local variables:
 Without `ts:*locals*` those assertions are ignored. The tree must have its
 source attached.
 
+## Highlighting
+
+A `highlighter` pairs a language with a highlights query and, optionally, a
+locals query and an injections query, all written to the conventions of
+tree-sitter's own highlighter. `highlight-tree` turns a tree into a flat list
+of spans that do not overlap, each with a highlight name such as
+`function.builtin`.
+
+```lisp
+(defvar *highlighter* (ts:load-highlighter "python"))   ; reads highlights.scm
+
+(multiple-value-bind (spans tree)
+    (ts:highlight-string *highlighter* "print(len(xs))  # count")
+  (dolist (span spans)
+    (format t "~D-~D ~A~%" (ts:span-start-byte span) (ts:span-end-byte span)
+            (ts:span-name span)))
+  (ts:write-highlighted-ansi *highlighter* tree)     ; coloured, for a terminal
+  (ts:write-highlighted-html *highlighter* tree))    ; <span class="ts-...">
+```
+
+- **Making one.** `make-highlighter` takes the queries as strings or `query`
+  objects. `load-highlighter` reads `highlights.scm`, `locals.scm` and
+  `injections.scm` from the language's subdirectory of a query directory:
+  those in `ts:*query-directories*`, in `TREE_SITTER_QUERY_DIR`, and
+  `share/tree-sitter/queries` next to each library directory (where Homebrew
+  puts them). `find-highlighter` does the same by name and remembers the
+  result; `register-highlighter` adds your own or an alias.
+- **Precedence.** The highlight of the innermost node shows. When several
+  patterns match the same node, the last one wins, so put general patterns
+  first. Captures beginning with `_` are not highlights.
+- **Locals.** With a locals query, a use of a local name is highlighted like
+  its definition, and `(#is? local)` / `(#is-not? local)` take effect.
+- **Injections.** `@injection.content` marks text in another language, named
+  by `@injection.language` or `(#set! injection.language "name")`;
+  `injection.self`, `injection.parent`, `injection.combined` and
+  `injection.include-children` are honoured. The `:injections` argument is
+  the function that finds a highlighter by language name
+  (`find-highlighter` by default; `nil` turns injections off). A span's
+  `span-language` says which language its text is in.
+- **Part of a document.** `:start-byte` and `:end-byte` limit the work and
+  the result to a range, such as what is on screen.
+- **Rendering.** `write-highlighted-ansi` takes a `:theme`, an alist from
+  highlight names to ANSI colour parameters (`ts:*ansi-theme*`), falling back
+  from `function.builtin` to `function`. `write-highlighted-html` writes
+  class names such as `ts-function-builtin`; the CSS is yours.
+  `map-highlighted-text` is the building block for other output.
+
+### Updating highlights after an edit
+
+`update-highlights` brings a list of spans up to date after an edit and an
+incremental reparse, highlighting only the stretch that may have changed:
+
+```lisp
+(ts:tree-edit tree edit)
+(let ((new-tree (ts:parse-string "python" new-source :old-tree tree)))
+  (multiple-value-bind (new-spans start end)
+      (ts:update-highlights *highlighter* spans tree new-tree edit)
+    ;; START and END bound the part of the new document to redraw.
+    ...))
+```
+
+It takes one `input-edit` or a list of them in the order applied. The
+stretch covers the edits, the ranges whose syntax changed, the tokens at its
+ends and any injection it touches; spans before it are shared with the old
+list and spans after it are moved. Two limits:
+
+- With a locals query the stretch runs to the end of the document, since a
+  changed definition alters the highlighting of the uses after it.
+- A predicate that tests the text of a node larger than a token is not
+  re-evaluated when text inside that node changes without a change of
+  syntax.
+
 ## Command line driver
 
     $ bin/cl-tree-sitter parse --text hello.py
@@ -213,6 +286,10 @@ source attached.
     pattern 0
       @name [0, 0] - [0, 1] identifier "x"
 
+    $ bin/cl-tree-sitter highlight hello.py           # coloured for a terminal
+    $ bin/cl-tree-sitter highlight --html hello.py    # <pre> with <span> classes
+    $ bin/cl-tree-sitter highlight -Q ~/queries hello.py
+
     $ echo 'puts 1' | bin/cl-tree-sitter parse --language ruby --sexp -
     $ bin/cl-tree-sitter languages
     $ bin/cl-tree-sitter help
@@ -220,3 +297,6 @@ source attached.
 The language comes from the file extension unless `--language` is given.
 The exit status is 1 when the source has syntax errors (which are listed on
 standard error) and 2 when something else went wrong.
+
+`highlight` needs the grammar's `highlights.scm`; `-Q DIR` adds a directory
+to look in, expecting `DIR/LANGUAGE/highlights.scm`.

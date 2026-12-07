@@ -205,4 +205,15 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:local-reference #:local-reference-p #:reference-name #:reference-node
    #:reference-scope #:reference-definition
    #:node-local-definition #:node-local-reference #:node-local-p
-   #:node-local-scope))
+   #:node-local-scope
+   ;; highlighting
+   #:highlighter #:make-highlighter #:load-highlighter #:find-highlighter
+   #:register-highlighter #:highlighter-not-found #:*query-directories*
+   #:highlighter-language #:highlighter-highlights #:highlighter-locals
+   #:highlighter-injections
+   #:highlight-tree #:highlight-string #:update-highlights
+   #:map-highlighted-text
+   #:highlight-span #:highlight-span-p #:span-start-byte #:span-end-byte
+   #:span-name #:span-language
+   #:write-highlighted-ansi #:write-highlighted-html #:*ansi-theme*
+   #:*injection-depth-limit*))
