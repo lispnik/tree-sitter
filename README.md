@@ -62,6 +62,7 @@ The main entry points:
 | Cursors   | `make-cursor`, `cursor-node`, `cursor-goto-first-child`, `cursor-goto-next-sibling`, … |
 | Queries   | `make-query`, `query-matches`, `query-captures`, `do-query-matches`, `define-predicate`, `make-query-cursor` |
 | Lookahead | `lookahead-symbol-names`, `make-lookahead-iterator`, `language-next-state` |
+| Locals    | `analyze-locals`, `node-local-definition`, `node-local-p`, `node-local-scope`, `definition-references` |
 
 Every exported function has a docstring. The raw C API is available in the
 package `tree-sitter/ffi`, where `ts_node_child` is `ts-node-child`.
@@ -145,14 +146,59 @@ Things to know:
   `query-predicates` returns them all as data.
 - **Properties.** `query-property-settings` returns what a pattern declares
   with `#set!`, and `query-property-predicates` what it asserts with `#is?`
-  and `#is-not?`, as objects with a key, a value and a capture name. They
-  carry no built-in meaning and do not filter matches.
+  and `#is-not?`, as objects with a key, a value and a capture name.
+  `define-property` gives a property a meaning, so that `#is?` and `#is-not?`
+  filter matches by it; `local` is built in (see below).
 
 Not bound: WebAssembly grammars and `ts_set_allocator`.
 
 The read callback receives a `TSPoint` by value, which this binding takes as
 one 64-bit integer. That matches the arm64 and x86-64 calling conventions;
 `parse-input` is not expected to work on 32-bit or big-endian targets.
+
+## Locals
+
+`analyze-locals` runs a *locals query* and works out which definition each
+name refers to. The query marks nodes with `@local.scope`,
+`@local.definition` (optionally `@local.definition.KIND`),
+`@local.definition-value` and `@local.reference`, the convention used by
+tree-sitter's own highlighter.
+
+```lisp
+(defvar *locals-query*
+  (ts:make-query "python" "
+    (function_definition) @local.scope
+    (parameters (identifier) @local.definition.parameter)
+    (assignment left: (identifier) @local.definition.var
+                right: (_) @local.definition-value)
+    (identifier) @local.reference"))
+
+(defvar *locals* (ts:analyze-locals *locals-query* *root*))
+
+(ts:node-local-definition *locals* some-identifier)   ; where is it defined?
+(ts:definition-references definition)                 ; where is it used?
+(ts:node-local-scope *locals* some-node)              ; which scope is this in?
+```
+
+A reference resolves to the nearest earlier definition of the same name in
+its own scope, then in the enclosing ones. A scope pattern with
+`(#set! local.scope-inherits false)` does not see enclosing names. As in
+tree-sitter's highlighter, a name used before its definition stays
+unresolved, so hoisted declarations are not found.
+
+Binding the result to `ts:*locals*` makes `(#is? local)` and
+`(#is-not? local)` take effect in other queries, for example to highlight
+only the identifiers that are not local variables:
+
+```lisp
+(let ((ts:*locals* *locals*))
+  (ts:query-captures
+   (ts:make-query "python" "((identifier) @variable.builtin (#is-not? local))")
+   *root*))
+```
+
+Without `ts:*locals*` those assertions are ignored. The tree must have its
+source attached.
 
 ## Command line driver
 

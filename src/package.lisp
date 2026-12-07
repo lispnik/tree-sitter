@@ -192,4 +192,17 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:match-capture #:match-capture-all
    #:capture #:capture-name #:capture-node #:capture-index
    #:query-matches #:query-captures #:do-query-matches
-   #:*predicate-handlers* #:define-predicate))
+   #:*predicate-handlers* #:define-predicate
+   #:*property-handlers* #:define-property
+   ;; locals
+   #:locals #:analyze-locals #:*locals* #:locals-tree #:locals-root-scope
+   #:locals-scopes #:locals-definitions #:locals-references
+   #:local-scope #:local-scope-p #:scope-node #:scope-parent #:scope-inherits-p
+   #:scope-definitions
+   #:local-definition #:local-definition-p #:definition-name #:definition-node
+   #:definition-kind #:definition-value-node #:definition-scope
+   #:definition-references
+   #:local-reference #:local-reference-p #:reference-name #:reference-node
+   #:reference-scope #:reference-definition
+   #:node-local-definition #:node-local-reference #:node-local-p
+   #:node-local-scope))

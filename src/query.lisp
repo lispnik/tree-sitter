@@ -204,9 +204,10 @@ information about a pattern to the program that runs it."
 #is-not?, as a list of QUERY-PROPERTY objects.  PROPERTY-NEGATED is true for
 those from #is-not?.
 
-These are assertions for the program running the query to check, such as
-(#is-not? local) in highlighting queries.  They are not applied when a query
-is run, unless a handler is defined for them with DEFINE-PREDICATE."
+These are assertions about the nodes a pattern captures, such as
+(#is-not? local) in highlighting queries.  When a query is run they are
+applied for the properties that have a meaning: \"local\", once *LOCALS* is
+bound, and any defined with DEFINE-PROPERTY.  The rest are ignored."
   (loop for predicate in (query-predicates query pattern-index)
         for name = (first predicate)
         when (or (string= "is?" name) (string= "is-not?" name))
@@ -310,6 +311,51 @@ without a handler, such as #set!, accept every match.")
 (define-predicate "not-any-of?" (match capture &rest strings)
   (notany (lambda (text) (member text strings :test #'string=))
           (argument-texts match capture)))
+
+;;; Property assertions: (#is? key value) and (#is-not? key value).
+;;;
+;;; Whether a property holds is decided per captured node by a handler for the
+;;; property's key.  The one such property this library knows is "local"; see
+;;; locals.lisp.
+
+(defvar *property-handlers* (make-hash-table :test 'equal)
+  "Maps a property key such as \"local\" to a function that decides whether
+the property holds for a node.  The function is called with the node and the
+QUERY-PROPERTY, and returns true, false, or :UNKNOWN if it cannot tell.")
+
+(defmacro define-property (key (node property) &body body)
+  "Give the query property KEY a meaning for #is? and #is-not?.  BODY is run
+with NODE bound to a captured node and PROPERTY to the QUERY-PROPERTY being
+tested.  It returns true if the property holds for the node, false if it does
+not, and :UNKNOWN if that cannot be decided, in which case the assertion is
+ignored."
+  `(setf (gethash ,key *property-handlers*)
+         (lambda (,node ,property)
+           (declare (ignorable ,node ,property))
+           ,@body)))
+
+(defun property-assertion-holds-p (match arguments negated)
+  "Decide an #is? or #is-not? predicate with ARGUMENTS for MATCH.  #is? wants
+the property to hold for every node concerned, #is-not? for none of them.
+The nodes are those of the capture named in the predicate, or else all the
+nodes MATCH captured."
+  (let* ((strings (remove-if-not #'stringp arguments))
+         (capture (second (find-if #'consp arguments)))
+         (handler (and strings (gethash (first strings) *property-handlers*))))
+    (or (null handler)
+        (let ((property (make-query-property (first strings) (second strings)
+                                             capture negated)))
+          (loop for node in (if capture
+                                (match-capture-all match capture)
+                                (mapcar #'capture-node (match-captures match)))
+                for holds = (funcall handler node property)
+                always (or (eq holds :unknown)
+                           (if negated (not holds) holds)))))))
+
+(define-predicate "is?" (match &rest arguments)
+  (property-assertion-holds-p match arguments nil))
+(define-predicate "is-not?" (match &rest arguments)
+  (property-assertion-holds-p match arguments t))
 
 (defun match-satisfies-predicates-p (query match)
   (loop for (name . arguments) in (aref (%predicates query)

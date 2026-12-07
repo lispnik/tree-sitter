@@ -1463,3 +1463,238 @@ RECORD, if given, is called with each offset and point requested."
   (let ((query (ts:make-query *python* "(identifier) @id")))
     (ts:free query)
     (signals ts:use-after-free (ts:query-matches query (root)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Locals: scopes, definitions and references
+
+(defparameter *locals-query*
+  "(function_definition) @local.scope
+(lambda) @local.scope
+(parameters (identifier) @local.definition.parameter)
+(lambda_parameters (identifier) @local.definition.parameter)
+(assignment left: (identifier) @local.definition.var
+            right: (_) @local.definition-value)
+(identifier) @local.reference")
+
+(defparameter *locals-source*
+  (format nil "~
+import os
+count = 1
+def f(a):
+    b = a + count
+    return b + c + os
+x = f(count)
+print(x, a, later)
+later = 2
+y = y + 1
+"))
+
+(defun analyze (&optional (source *locals-source*) (query *locals-query*))
+  (let ((root (root source)))
+    (values (ts:analyze-locals (ts:make-query *python* query) root) root)))
+
+(defun identifier-at (root row column)
+  "The identifier that starts at ROW and COLUMN."
+  (ts:node-descendant-for-point-range root (ts:make-point row column)
+                                      (ts:make-point row (1+ column))))
+
+(defun definition-position (definition)
+  (and definition
+       (let ((point (ts:node-start-point (ts:definition-node definition))))
+         (list (ts:point-row point) (ts:point-column point)))))
+
+(python-test locals-structure
+  (multiple-value-bind (locals root) (analyze)
+    (is (eq (ts:node-tree root) (ts:locals-tree locals)))
+    ;; The module is a scope although the query does not say so.
+    (is (equal '("module" "function_definition")
+               (mapcar (lambda (scope) (ts:node-type (ts:scope-node scope)))
+                       (ts:locals-scopes locals))))
+    (let ((module (first (ts:locals-scopes locals)))
+          (function (second (ts:locals-scopes locals))))
+      (is (eq module (ts:locals-root-scope locals)))
+      (is (null (ts:scope-parent module)))
+      (is (eq module (ts:scope-parent function)))
+      (is (ts:scope-inherits-p function))
+      (is (equal '("count" "x" "later" "y")
+                 (mapcar #'ts:definition-name (ts:scope-definitions module))))
+      (is (equal '("a" "b")
+                 (mapcar #'ts:definition-name (ts:scope-definitions function))))
+      (is (every (lambda (definition) (eq function (ts:definition-scope definition)))
+                 (ts:scope-definitions function))))
+    (is (equal '("count" "a" "b" "x" "later" "y")
+               (mapcar #'ts:definition-name (ts:locals-definitions locals))))
+    (is (equal '("var" "parameter" "var" "var" "var" "var")
+               (mapcar #'ts:definition-kind (ts:locals-definitions locals))))
+    (is (every #'ts:local-definition-p (ts:locals-definitions locals)))
+    (is (every #'ts:local-reference-p (ts:locals-references locals)))
+    ;; Every identifier is a reference, in document order.
+    (is (= 20 (length (ts:locals-references locals))))
+    (is (equal '("os" "count" "f" "a" "b")
+               (mapcar #'ts:reference-name
+                       (subseq (ts:locals-references locals) 0 5))))
+    (is (search "2 scopes, 6 definitions" (princ-to-string locals)))))
+
+(python-test locals-resolution
+  (multiple-value-bind (locals root) (analyze)
+    (flet ((resolve (row column)
+             (definition-position
+              (ts:node-local-definition locals (identifier-at root row column)))))
+      ;; Inside the function: the parameter, the local, and a module name.
+      (is (equal '(2 6) (resolve 3 8)))    ; a      in  b = a + count
+      (is (equal '(1 0) (resolve 3 12)))   ; count  seen from inside f
+      (is (equal '(3 4) (resolve 4 11)))   ; b      in  return b + c + os
+      (is (null (resolve 4 15)))           ; c      is defined nowhere
+      (is (null (resolve 4 19)))           ; os     is not marked as a definition
+      ;; At module level.
+      (is (equal '(1 0) (resolve 5 6)))    ; count  in  x = f(count)
+      (is (equal '(5 0) (resolve 6 6)))    ; x      in  print(x, a, later)
+      (is (null (resolve 6 9)))            ; a      belongs to f
+      (is (null (resolve 6 12)))           ; later  is used before it is defined
+      (is (null (resolve 5 4)))            ; f      is not marked as a definition
+      ;; A definition is local, and refers to itself.
+      (is (equal '(3 4) (resolve 3 4)))    ; b      in  b = a + count
+      (is (equal '(7 0) (resolve 7 0)))    ; later  in  later = 2
+      ;; A name is not visible in the value that is being given to it.
+      (is (equal '(8 0) (resolve 8 0)))    ; y      on the left of  y = y + 1
+      (is (null (resolve 8 4))))           ; y      on the right
+    (is (ts:node-local-p locals (identifier-at root 3 8)))
+    (is (not (ts:node-local-p locals (identifier-at root 4 15))))
+    ;; Nodes that the query did not mark, and nodes of another tree.
+    (is (not (ts:node-local-p locals root)))
+    (is (null (ts:node-local-reference locals root)))
+    (is (not (ts:node-local-p locals (identifier-at (root *locals-source*) 3 8))))))
+
+(python-test locals-references-and-scopes
+  (multiple-value-bind (locals root) (analyze)
+    (let* ((reference (ts:node-local-reference locals (identifier-at root 3 12)))
+           (count (ts:reference-definition reference)))
+      (is (string= "count" (ts:reference-name reference)))
+      (is (ts:node-eq (identifier-at root 3 12) (ts:reference-node reference)))
+      (is (string= "function_definition"
+                   (ts:node-type (ts:scope-node (ts:reference-scope reference)))))
+      (is (string= "count" (ts:definition-name count)))
+      (is (string= "1" (ts:node-text (ts:definition-value-node count))))
+      ;; Find usages: the definition itself and its two uses.
+      (is (equal '((1 0) (3 12) (5 6))
+                 (mapcar (lambda (reference)
+                           (let ((point (ts:node-start-point
+                                         (ts:reference-node reference))))
+                             (list (ts:point-row point) (ts:point-column point))))
+                         (ts:definition-references count))))
+      (is (search "count (var) [1, 0], 3 references" (princ-to-string count))))
+    (let ((unresolved (ts:node-local-reference locals (identifier-at root 4 15))))
+      (is (null (ts:reference-definition unresolved)))
+      (is (search "unresolved" (princ-to-string unresolved))))
+    ;; The scope of any node, marked or not.
+    (is (string= "function_definition"
+                 (ts:node-type (ts:scope-node
+                                (ts:node-local-scope locals (identifier-at root 4 11))))))
+    (is (eq (ts:locals-root-scope locals)
+            (ts:node-local-scope locals (identifier-at root 6 6))))
+    (is (eq (ts:locals-root-scope locals) (ts:node-local-scope locals root)))))
+
+(python-test locals-shadowing-and-nesting
+  (multiple-value-bind (locals root)
+      (analyze (format nil "~
+v = 1
+v = 2
+def outer(v):
+    def inner():
+        return v
+    g = lambda v: v
+    return v
+print(v)
+"))
+    (flet ((resolve (row column)
+             (definition-position
+              (ts:node-local-definition locals (identifier-at root row column)))))
+      (is (= 4 (length (ts:locals-scopes locals))))
+      (is (equal '(2 10) (resolve 4 15)))  ; v in inner: outer's parameter
+      (is (equal '(5 15) (resolve 5 18)))  ; v in the lambda: its own parameter
+      (is (equal '(2 10) (resolve 6 11)))  ; v in outer
+      (is (equal '(1 0) (resolve 7 6))))   ; v at the end: the later assignment
+    ;; inner's scope is inside outer's, which is inside the module's.
+    (let ((inner (ts:node-local-scope locals (identifier-at root 4 15))))
+      (is (string= "function_definition" (ts:node-type (ts:scope-node inner))))
+      (is (eq (ts:locals-root-scope locals)
+              (ts:scope-parent (ts:scope-parent inner)))))))
+
+(python-test locals-scope-inherits
+  ;; A scope may refuse to see the names around it.
+  (let ((source (format nil "n = 1~%def f(a):~%    return a + n~%")))
+    (multiple-value-bind (locals root) (analyze source)
+      (is (ts:node-local-p locals (identifier-at root 2 15))))
+    (multiple-value-bind (locals root)
+        (analyze source
+                 "((function_definition) @local.scope (#set! local.scope-inherits false))
+                  (parameters (identifier) @local.definition)
+                  (assignment left: (identifier) @local.definition)
+                  (identifier) @local.reference")
+      (is (not (ts:scope-inherits-p (second (ts:locals-scopes locals)))))
+      (is (ts:node-local-p locals (identifier-at root 2 11)))         ; a
+      (is (not (ts:node-local-p locals (identifier-at root 2 15))))   ; n
+      (is (null (ts:definition-kind (first (ts:locals-definitions locals))))))))
+
+(python-test locals-of-a-subtree
+  ;; Analysing one function sees only what is inside it.
+  (let* ((root (root *locals-source*))
+         (function (find-node root "function_definition"))
+         (locals (ts:analyze-locals (ts:make-query *python* *locals-query*) function)))
+    (is (= 1 (length (ts:locals-scopes locals))))
+    (is (ts:node-eq function (ts:scope-node (ts:locals-root-scope locals))))
+    (is (equal '("a" "b") (mapcar #'ts:definition-name (ts:locals-definitions locals))))
+    (is (ts:node-local-p locals (identifier-at root 3 8)))          ; a
+    (is (not (ts:node-local-p locals (identifier-at root 3 12))))   ; count
+    (is (null (ts:node-local-scope locals (identifier-at root 6 6))))))
+
+(python-test is-local-predicates
+  (multiple-value-bind (locals root) (analyze)
+    (flet ((texts (pattern)
+             (mapcar (lambda (capture) (ts:node-text (ts:capture-node capture)))
+                     (ts:query-captures (ts:make-query *python* pattern) root))))
+      (let ((everything (texts "(identifier) @id"))
+            (local "((identifier) @id (#is? local))")
+            (not-local "((identifier) @id (#is-not? local))"))
+        (is (= 20 (length everything)))
+        ;; Without *LOCALS* the assertions are ignored.
+        (is (equal everything (texts local)))
+        (is (equal everything (texts not-local)))
+        (let ((ts:*locals* locals))
+          (is (equal '("count" "a" "b" "a" "count" "b" "x" "count" "x" "later" "y")
+                     (texts local)))
+          (is (equal '("os" "f" "c" "os" "f" "print" "a" "later" "y")
+                     (texts not-local)))
+          (is (= 20 (+ (length (texts local)) (length (texts not-local)))))
+          ;; Naming a capture tests that capture only.
+          (is (equal '("f" "count" "print" "x")
+                     (texts "((call function: (identifier) @fn
+                                     arguments: (argument_list (identifier) @arg))
+                              (#is? @arg local) (#is-not? @fn local))")))
+          ;; Without a capture, every node of the match is tested.
+          (is (null (texts "((call function: (identifier) @fn
+                                   arguments: (argument_list (identifier) @arg))
+                            (#is? local))")))
+          ;; Other properties still mean nothing, and predicates can be off.
+          (is (equal everything (texts "((identifier) @id (#is? frobnicated))")))
+          (is (= 20 (length (ts:query-matches (ts:make-query *python* local) root
+                                              :predicates nil)))))))))
+
+(python-test define-property
+  (let ((ts:*property-handlers* (let ((table (make-hash-table :test 'equal)))
+                                  (maphash (lambda (k v) (setf (gethash k table) v))
+                                           ts:*property-handlers*)
+                                  table)))
+    (ts:define-property "length" (node property)
+      (= (length (ts:node-text node))
+         (parse-integer (ts:property-value property))))
+    (ts:define-property "undecided" (node property)
+      :unknown)
+    (flet ((texts (pattern)
+             (mapcar (lambda (capture) (ts:node-text (ts:capture-node capture)))
+                     (ts:query-captures (ts:make-query *python* pattern)
+                                        (root "ab = cde + f")))))
+      (is (equal '("ab") (texts "((identifier) @id (#is? length \"2\"))")))
+      (is (equal '("cde" "f") (texts "((identifier) @id (#is-not? length \"2\"))")))
+      (is (equal '("ab" "cde" "f") (texts "((identifier) @id (#is? undecided))")))
+      (is (equal '("ab" "cde" "f") (texts "((identifier) @id (#is-not? undecided))"))))))
