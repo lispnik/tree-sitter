@@ -25,7 +25,12 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:ts-language-metadata #:ts-input #:ts-parse-options #:ts-parse-state
    #:input-encoding #:symbol-type #:quantifier #:query-error
    #:predicate-step-type
+   #:ts-query-cursor-options #:ts-query-cursor-state #:ts-logger #:log-type
    ;; C functions
+   #:ts-query-cursor-exec-with-options #:ts-parser-set-logger
+   #:ts-point-edit #:ts-range-edit #:ts-query-copy #:ts-language-is-parseable
+   #:ts-query-cursor-set-containing-byte-range
+   #:ts-query-cursor-set-containing-point-range
    #:ts-parser-parse-with-options #:ts-lookahead-iterator-reset
    #:ts-lookahead-iterator-language
    #:ts-parser-new #:ts-parser-delete #:ts-parser-language
@@ -118,6 +123,7 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:language-field-count #:language-symbol-name #:language-symbol-id
    #:language-symbol-type #:language-field-name #:language-field-id
    #:language-supertypes #:language-subtypes #:language-next-state
+   #:language-copy #:language-parseable-p
    ;; lookahead
    #:lookahead-iterator #:make-lookahead-iterator #:lookahead-iterator-next
    #:lookahead-iterator-symbol #:lookahead-iterator-symbol-name
@@ -126,14 +132,15 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:+language-version+ #:+min-compatible-language-version+
    ;; parser
    #:parser #:make-parser #:parser-language #:parser-included-ranges
-   #:parser-reset #:parse-string #:parse-octets #:parse-file #:parse-input
+   #:parser-reset #:parser-logger #:parser-print-dot-graphs #:parse-string #:parse-octets #:parse-file #:parse-input
    ;; tree
-   #:tree #:tree-root-node #:tree-language #:tree-source #:tree-copy
+   #:tree #:tree-root-node #:tree-language #:tree-source #:tree-encoding
+   #:tree-copy #:tree-root-node-with-offset #:tree-dot-graph
    #:tree-edit #:tree-changed-ranges #:tree-included-ranges
    #:input-edit #:make-input-edit #:input-edit-p
    #:input-edit-start-byte #:input-edit-old-end-byte #:input-edit-new-end-byte
    #:input-edit-start-point #:input-edit-old-end-point
-   #:input-edit-new-end-point #:byte-offset-point
+   #:input-edit-new-end-point #:byte-offset-point #:point-edit #:range-edit
    ;; resource management
    #:free #:with-freeing
    ;; node
@@ -163,16 +170,25 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:cursor-goto-previous-sibling #:cursor-goto-first-child
    #:cursor-goto-last-child #:cursor-goto-descendant
    #:cursor-goto-first-child-for-byte #:cursor-goto-first-child-for-point
-   #:cursor-descendant-index #:cursor-depth #:cursor-reset #:cursor-copy
+   #:cursor-descendant-index #:cursor-depth #:cursor-reset #:cursor-reset-to
+   #:cursor-copy
    ;; queries
-   #:query #:make-query #:query-language #:query-pattern-count
+   #:query #:make-query #:query-copy #:query-source #:query-language #:query-pattern-count
    #:query-capture-count
    #:query-string-count #:query-capture-names #:query-capture-name
    #:query-capture-quantifier #:query-predicates
+   #:query-property-settings #:query-property-predicates
+   #:query-property #:query-property-p #:property-key #:property-value
+   #:property-capture #:property-negated
    #:query-pattern-start-byte #:query-pattern-end-byte
    #:query-pattern-rooted-p #:query-pattern-non-local-p
+   #:query-pattern-guaranteed-at-step-p
    #:query-disable-capture #:query-disable-pattern
-   #:query-match #:match-id #:match-pattern-index #:match-captures
+   #:query-cursor #:make-query-cursor #:query-cursor-exec #:query-cursor-query
+   #:query-cursor-next-match #:query-cursor-next-capture
+   #:query-cursor-remove-match #:query-cursor-match-limit
+   #:query-cursor-exceeded-match-limit-p #:query-cursor-cancelled-p
+   #:query-match #:query-match-p #:match-id #:match-pattern-index #:match-captures
    #:match-capture #:match-capture-all
    #:capture #:capture-name #:capture-node #:capture-index
    #:query-matches #:query-captures #:do-query-matches

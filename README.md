@@ -57,10 +57,10 @@ The main entry points:
 |-----------|-----------|
 | Languages | `load-language`, `available-languages`, `language-symbol-id`, `language-field-id`, … |
 | Parsing   | `parse-string`, `parse-octets`, `parse-file`, `parse-input`, `make-parser`, `(setf parser-included-ranges)` |
-| Trees     | `tree-root-node`, `tree-edit`, `tree-changed-ranges`, `tree-copy` |
+| Trees     | `tree-root-node`, `tree-edit`, `tree-changed-ranges`, `tree-copy`, `tree-dot-graph` |
 | Nodes     | `node-type`, `node-text`, `node-child`, `node-parent`, `node-child-by-field-name`, `node-start-point`, `node-sexp`, `node-edit`, `do-children`, `do-tree`, … |
 | Cursors   | `make-cursor`, `cursor-node`, `cursor-goto-first-child`, `cursor-goto-next-sibling`, … |
-| Queries   | `make-query`, `query-matches`, `query-captures`, `do-query-matches`, `define-predicate` |
+| Queries   | `make-query`, `query-matches`, `query-captures`, `do-query-matches`, `define-predicate`, `make-query-cursor` |
 | Lookahead | `lookahead-symbol-names`, `make-lookahead-iterator`, `language-next-state` |
 
 Every exported function has a docstring. The raw C API is available in the
@@ -68,8 +68,26 @@ package `tree-sitter/ffi`, where `ts_node_child` is `ts-node-child`.
 
 Things to know:
 
-- **Positions are bytes.** Offsets and columns count bytes of the UTF-8
+- **Positions are bytes.** Offsets and columns count bytes of the encoded
   source, not characters. Use `node-text` rather than `subseq`.
+- **Encodings.** The parse functions take `:encoding`, one of `:utf-8` (the
+  default), `:utf-16le` and `:utf-16be`. With UTF-16 every offset and column
+  is twice a UTF-16 code unit index, which is what editors that count code
+  units need. `node-text` and query predicates decode with the tree's
+  encoding (`tree-encoding`).
+- **Other encodings.** Pass `:decoder`, a function that reads one character
+  from a vector of octets, and name the encoding as Babel knows it:
+
+  ```lisp
+  (ts:parse-octets "python" octets
+                   :encoding :latin-1
+                   :decoder (lambda (octets start end)
+                              (declare (ignore end))
+                              (values (aref octets start) 1)))
+  ```
+
+  It returns the code point (or `NIL` for invalid input) and the number of
+  octets used. It runs once per character, so keep it fast.
 - **Null nodes are `NIL`.** `node-parent` of the root, a missing child, and so
   on return `NIL`.
 - **Memory.** Parsers, trees, cursors and queries are freed by the garbage
@@ -79,9 +97,12 @@ Things to know:
 - **Incremental parsing.** Call `tree-edit` with a `make-input-edit`, then
   parse the new text with `:old-tree`. `byte-offset-point` computes the points
   an edit needs, and `node-edit` brings a node you kept up to date.
+  `point-edit` and `range-edit` do the same for positions and ranges you hold
+  outside a tree.
 - **Parsing a buffer.** `parse-input` takes a function instead of a string.
   It is called with a byte offset and the point there, and returns some text
-  starting at that offset (a string or UTF-8 octets), or `NIL` at the end:
+  starting at that offset (a string, or octets in the parse's encoding), or
+  `NIL` at the end:
 
   ```lisp
   (ts:parse-input "python"
@@ -94,16 +115,40 @@ Things to know:
   of the byte offset reached and an error flag. Returning true cancels the
   parse, which then returns `NIL`. A parser object resumes when asked to parse
   the same text again; call `parser-reset` to parse something else.
+- **Cancelling a query.** `query-matches`, `query-captures` and
+  `do-query-matches` also take `:progress`, a function of the byte offset
+  reached. Returning true stops the query; what was found so far is returned,
+  with a second value of true. The function is consulted periodically, not
+  before every match.
+- **Query cursors.** `query-matches` and `query-captures` collect everything.
+  To take results one at a time, make a cursor: `make-query-cursor`,
+  `query-cursor-exec`, then `query-cursor-next-match` or
+  `query-cursor-next-capture` until they return `NIL`. A cursor can be reused
+  for many queries.
+- **Match limits.** With `:match-limit`, tree-sitter drops matches rather than
+  grow without bound. The third value of `query-matches` and `query-captures`
+  (and `query-cursor-exceeded-match-limit-p`) is true when that happened.
+- **Query ranges.** `:start-byte`/`:end-byte` (or the `-point` versions)
+  report matches that overlap the range. `:containing-start-byte`/
+  `:containing-end-byte` (and `-point`) report only matches that lie wholly
+  inside it. The two can be combined.
+- **Debugging.** `tree-dot-graph` returns a tree as Graphviz DOT, and
+  `parser-print-dot-graphs` makes a parser log its work to a file.
+  `(setf (ts:parser-logger parser) function)` sends the parser's own trace to
+  a function of a type (`:parse` or `:lex`) and a message.
 - **What was expected here?** `lookahead-symbol-names` lists the symbols valid
   in a parse state, e.g. `(node-parse-state error-node)`.
 - **Predicates.** `#eq?`, `#match?`, `#any-of?` and their `not-`/`any-`
   variants are applied to matches. Regular expressions are CL-PPCRE's, which
   differ in small ways from the Rust syntax other tree-sitter hosts use.
-  Other predicates (`#set!`, …) are ignored unless you add them with
-  `define-predicate`; `query-predicates` returns them as data.
+  Other predicates are ignored unless you add them with `define-predicate`;
+  `query-predicates` returns them all as data.
+- **Properties.** `query-property-settings` returns what a pattern declares
+  with `#set!`, and `query-property-predicates` what it asserts with `#is?`
+  and `#is-not?`, as objects with a key, a value and a capture name. They
+  carry no built-in meaning and do not filter matches.
 
-Not bound: UTF-16 input, query progress callbacks, the logger, WebAssembly
-grammars and `ts_set_allocator`.
+Not bound: WebAssembly grammars and `ts_set_allocator`.
 
 The read callback receives a `TSPoint` by value, which this binding takes as
 one 64-bit integer. That matches the arm64 and x86-64 calling conventions;

@@ -79,6 +79,19 @@
   (is (null (ts:language-field-id *python* "no_such_field")))
   (is (listp (ts:language-supertypes *python*))))
 
+(python-test language-parseable
+  (is (eq t (ts:language-parseable-p *python*)))
+  (is (eq t (ts:language-parseable-p (ts:tree-language (parse)))))
+  (is (eq t (ts:language-parseable-p (ts:node-language (root))))))
+
+(python-test language-copy
+  (let ((copy (ts:language-copy *python*)))
+    (is (not (eq copy *python*)))
+    (is (string= "python" (ts:language-name copy)))
+    (is (= (ts:language-symbol-count *python*) (ts:language-symbol-count copy)))
+    (is (string= "(module (pass_statement))"
+                 (ts:node-string (ts:tree-root-node (ts:parse-string copy "pass")))))))
+
 (test language-not-found
   (signals ts:language-not-found
     (ts:load-language "surely-no-such-language"))
@@ -291,6 +304,299 @@ RECORD, if given, is called with each offset and point requested."
                      :progress (lambda (offset has-error)
                                  (declare (ignore offset has-error))
                                  (error 'division-by-zero)))))
+
+;;; ---------------------------------------------------------------------------
+;;; UTF-16 input
+
+(defparameter *wide-source* (format nil "é = '𝄞'~%name = 1~%")
+  "Text with a two byte character and one outside the basic plane.")
+
+(python-test utf-16-parse-string
+  (dolist (encoding '(:utf-16le :utf-16be))
+    (let* ((tree (ts:parse-string *python* *wide-source* :encoding encoding))
+           (root (ts:tree-root-node tree))
+           (string (find-node root "string"))
+           (name (find-node (ts:node-named-child root 1) "identifier")))
+      (is (eq encoding (ts:tree-encoding tree)))
+      (is (not (ts:node-has-error-p root)))
+      (is (string= (ts:node-string (root *wide-source*)) (ts:node-string root)))
+      ;; Offsets and columns count bytes of UTF-16: two per code unit.
+      (is (= 0 (ts:node-start-byte root)))
+      (is (= 36 (ts:node-end-byte root)))
+      (is (= 8 (ts:node-start-byte string)))
+      (is (= 16 (ts:node-end-byte string)))  ; quote, surrogate pair, quote
+      (is (point= (ts:node-start-point string) 0 8))
+      (is (point= (ts:node-start-point name) 1 0))
+      (is (point= (ts:node-end-point name) 1 8))
+      ;; Text comes back decoded.
+      (is (string= "'𝄞'" (ts:node-text string)))
+      (is (string= "name" (ts:node-text name)))
+      (is (string= *wide-source* (ts:node-text root)))
+      (is (eq encoding (ts:tree-encoding (ts:tree-copy tree))))))
+  (is (eq :utf-8 (ts:tree-encoding (parse))))
+  (signals error (ts:parse-string *python* "x = 1" :encoding :latin-1)))
+
+(python-test utf-16-octets-file-and-input
+  (let ((octets (babel:string-to-octets *wide-source* :encoding :utf-16le))
+        (expected (ts:node-string (root *wide-source*))))
+    (is (string= expected
+                 (ts:node-string
+                  (ts:tree-root-node
+                   (ts:parse-octets *python* octets :encoding :utf-16le)))))
+    (uiop:with-temporary-file (:pathname path :stream stream :type "py"
+                               :element-type '(unsigned-byte 8))
+      (write-sequence octets stream)
+      (finish-output stream)
+      :close-stream
+      (let ((tree (ts:parse-file *python* path :encoding :utf-16le)))
+        (is (string= expected (ts:node-string (ts:tree-root-node tree))))
+        (is (string= "'𝄞'" (ts:node-text (find-node (ts:tree-root-node tree)
+                                                    "string"))))))
+    ;; A reader handing out octets two code units at a time, checked against
+    ;; the points it is given.
+    (let* ((requests '())
+           (tree (ts:parse-input
+                  *python*
+                  (lambda (offset point)
+                    (push (cons offset point) requests)
+                    (when (< offset (length octets))
+                      (subseq octets offset (min (length octets) (+ offset 4)))))
+                  :encoding :utf-16le)))
+      (is (string= expected (ts:node-string (ts:tree-root-node tree))))
+      (is (every (lambda (request)
+                   (equalp (cdr request)
+                           (ts:byte-offset-point *wide-source* (car request)
+                                                 :encoding :utf-16le)))
+                 requests)))
+    ;; A reader handing out strings: they are encoded for the parser.
+    (is (string= expected
+                 (ts:node-string
+                  (ts:tree-root-node
+                   (ts:parse-input *python*
+                                   (lambda (offset point)
+                                     (declare (ignore point))
+                                     (when (zerop offset) *wide-source*))
+                                   :encoding :utf-16be)))))
+    ;; With progress, which takes the other code path for whole documents.
+    (is (string= expected
+                 (ts:node-string
+                  (ts:tree-root-node
+                   (ts:parse-string *python* *wide-source*
+                                    :encoding :utf-16le
+                                    :progress (constantly nil))))))))
+
+(python-test utf-16-queries
+  (let* ((root (ts:tree-root-node
+                (ts:parse-string *python* *wide-source* :encoding :utf-16le)))
+         (query (ts:make-query *python* "((identifier) @id (#eq? @id \"é\"))")))
+    (is (equal '("é") (mapcar (lambda (capture)
+                                (ts:node-text (ts:capture-node capture)))
+                              (ts:query-captures query root))))))
+
+(test byte-offset-point-utf-16
+  (let ((source (format nil "aé~%𝄞b")))
+    (dolist (encoding '(:utf-16le :utf-16be))
+      (is (point= (ts:byte-offset-point source 0 :encoding encoding) 0 0))
+      (is (point= (ts:byte-offset-point source 4 :encoding encoding) 0 4))
+      (is (point= (ts:byte-offset-point source 6 :encoding encoding) 1 0))
+      (is (point= (ts:byte-offset-point source 10 :encoding encoding) 1 4))
+      (is (point= (ts:byte-offset-point source 99 :encoding encoding) 1 6))))
+  ;; A byte with the value 10 inside another character is not a newline.
+  (is (point= (ts:byte-offset-point (string (code-char #x0A0A)) 2
+                                    :encoding :utf-16le)
+              0 2)))
+
+;;; ---------------------------------------------------------------------------
+;;; Custom decoders
+
+(defun latin-1-decoder (octets start end)
+  "Reads one Latin-1 character: every octet is a code point."
+  (declare (ignore end))
+  (values (aref octets start) 1))
+
+(defun utf-32le-decoder (octets start end)
+  "Reads one UTF-32 character, or reports the input as invalid."
+  (if (< (- end start) 4)
+      (values nil (- end start))
+      (values (logior (aref octets start)
+                      (ash (aref octets (+ start 1)) 8)
+                      (ash (aref octets (+ start 2)) 16)
+                      (ash (aref octets (+ start 3)) 24))
+              4)))
+
+(python-test custom-decoder-latin-1
+  (let* ((source (format nil "é = 'ü'~%name = 1~%"))
+         (tree (ts:parse-string *python* source
+                                :encoding :latin-1 :decoder #'latin-1-decoder))
+         (root (ts:tree-root-node tree))
+         (string (find-node root "string")))
+    (is (eq :latin-1 (ts:tree-encoding tree)))
+    (is (not (ts:node-has-error-p root)))
+    (is (string= (ts:node-string (root source)) (ts:node-string root)))
+    ;; One byte per character.
+    (is (= (length source) (ts:node-end-byte root)))
+    (is (= 4 (ts:node-start-byte string)))
+    (is (= 7 (ts:node-end-byte string)))
+    (is (string= "'ü'" (ts:node-text string)))
+    (is (string= "é" (ts:node-text (find-node root "identifier"))))
+    ;; Read as UTF-8, the same bytes are not valid Python.
+    (is (ts:node-has-error-p
+         (ts:tree-root-node
+          (ts:parse-octets *python*
+                           (babel:string-to-octets source :encoding :latin-1)))))
+    ;; Predicates see the decoded text.
+    (is (= 1 (length (ts:query-captures
+                      (ts:make-query *python* "((identifier) @id (#eq? @id \"é\"))")
+                      root))))))
+
+(python-test custom-decoder-utf-32
+  (let* ((source (format nil "é = '𝄞'~%name = 1~%"))
+         (octets (babel:string-to-octets source :encoding :utf-32le))
+         (expected (ts:node-string (root source))))
+    (let* ((tree (ts:parse-octets *python* octets :encoding :utf-32le
+                                                  :decoder #'utf-32le-decoder))
+           (root (ts:tree-root-node tree))
+           (string (find-node root "string")))
+      (is (string= expected (ts:node-string root)))
+      (is (= (* 4 (length source)) (ts:node-end-byte root)))
+      (is (= 16 (ts:node-start-byte string)))
+      (is (= 28 (ts:node-end-byte string)))
+      (is (string= "'𝄞'" (ts:node-text string))))
+    ;; From a file, and from a reader in chunks that split characters.
+    (uiop:with-temporary-file (:pathname path :stream stream :type "py"
+                               :element-type '(unsigned-byte 8))
+      (write-sequence octets stream)
+      (finish-output stream)
+      :close-stream
+      (is (string= expected
+                   (ts:node-string
+                    (ts:tree-root-node
+                     (ts:parse-file *python* path :encoding :utf-32le
+                                                  :decoder #'utf-32le-decoder))))))
+    (dolist (size '(4 6 7 1000))
+      (is (string= expected
+                   (ts:node-string
+                    (ts:tree-root-node
+                     (ts:parse-input
+                      *python*
+                      (lambda (offset point)
+                        (declare (ignore point))
+                        (when (< offset (length octets))
+                          (subseq octets offset (min (length octets)
+                                                     (+ offset size)))))
+                      :encoding :utf-32le :decoder #'utf-32le-decoder))))))
+    ;; A reader may return strings, which are encoded for the decoder.
+    (is (string= expected
+                 (ts:node-string
+                  (ts:tree-root-node
+                   (ts:parse-input *python*
+                                   (lambda (offset point)
+                                     (declare (ignore point))
+                                     (when (zerop offset) source))
+                                   :encoding :utf-32le
+                                   :decoder 'utf-32le-decoder)))))
+    ;; With a progress function as well.
+    (is (string= expected
+                 (ts:node-string
+                  (ts:tree-root-node
+                   (ts:parse-octets *python* octets
+                                    :encoding :utf-32le
+                                    :decoder #'utf-32le-decoder
+                                    :progress (constantly nil))))))))
+
+(python-test custom-decoder-misbehaving
+  ;; Invalid input shows up as a syntax error, not as a crash.
+  (let ((tree (ts:parse-string *python* "x = 1"
+                               :encoding :latin-1
+                               :decoder (lambda (octets start end)
+                                          (declare (ignore end))
+                                          (if (= start 2)
+                                              (values nil 1)
+                                              (values (aref octets start) 1))))))
+    (is (ts:node-has-error-p (ts:tree-root-node tree))))
+  ;; Nonsense return values are tolerated.
+  (is (typep (ts:parse-string *python* "x = 1" :encoding :latin-1
+                                               :decoder (constantly :junk))
+             'ts:tree))
+  (is (typep (ts:parse-string *python* "x = 1"
+                              :encoding :latin-1
+                              :decoder (lambda (octets start end)
+                                         (declare (ignore end))
+                                         (values (aref octets start) 99)))
+             'ts:tree))
+  ;; An error is signalled to the caller, and the parser stays usable.
+  (let ((parser (ts:make-parser *python*)))
+    (signals division-by-zero
+      (ts:parse-string parser "x = 1" :encoding :latin-1
+                                      :decoder (lambda (octets start end)
+                                                 (declare (ignore octets start end))
+                                                 (error 'division-by-zero))))
+    (is (string= "(module (pass_statement))"
+                 (ts:node-string (ts:tree-root-node (ts:parse-string parser "pass"))))))
+  ;; An encoding tree-sitter does not know needs a decoder.
+  (signals error (ts:parse-string *python* "x = 1" :encoding :latin-1))
+  (signals error (ts:parse-input *python* (constantly nil) :encoding :latin-1)))
+
+;;; ---------------------------------------------------------------------------
+;;; Logging
+
+(python-test parser-logger
+  (let ((parser (ts:make-parser *python*))
+        (messages '()))
+    (is (null (ts:parser-logger parser)))
+    (flet ((logger (type message) (push (cons type message) messages)))
+      (setf (ts:parser-logger parser) #'logger)
+      (is (eq #'logger (ts:parser-logger parser)))
+      (ts:parse-string parser "x = 1")
+      (is (plusp (length messages)))
+      (is (every (lambda (entry)
+                   (and (member (car entry) '(:parse :lex))
+                        (stringp (cdr entry))))
+                 messages))
+      (is (find :parse messages :key #'car))
+      (is (find :lex messages :key #'car))
+      (is (find-if (lambda (entry) (search "identifier" (cdr entry))) messages))
+      ;; It also logs parses that go through a reader function.
+      (setf messages '())
+      (ts:parse-input parser (chunk-reader "y = 2" 2))
+      (is (plusp (length messages)))
+      ;; Switched off, it is silent.
+      (setf (ts:parser-logger parser) nil)
+      (is (null (ts:parser-logger parser)))
+      (setf messages '())
+      (ts:parse-string parser "x = 1")
+      (is (null messages)))))
+
+(python-test parser-logger-is-per-parser
+  (let ((loud (ts:make-parser *python*))
+        (quiet (ts:make-parser *python*))
+        (count 0))
+    (setf (ts:parser-logger loud) (lambda (type message)
+                                    (declare (ignore type message))
+                                    (incf count)))
+    (ts:parse-string quiet "x = 1")
+    (is (zerop count))
+    (ts:parse-string loud "x = 1")
+    (is (plusp count))
+    ;; A freed parser forgets its logger.
+    (ts:free loud)
+    (signals ts:use-after-free (ts:parser-logger loud))))
+
+(python-test parser-logger-error
+  (let ((parser (ts:make-parser *python*))
+        (calls 0))
+    (setf (ts:parser-logger parser) (lambda (type message)
+                                      (declare (ignore type message))
+                                      (when (>= (incf calls) 3)
+                                        (error 'division-by-zero))))
+    (signals division-by-zero (ts:parse-string parser "x = 1"))
+    ;; The function was silenced after the error, for that parse only.
+    (is (= 3 calls))
+    (signals division-by-zero (ts:parse-input parser (chunk-reader "x = 1" 2)))
+    (is (= 4 calls))
+    (setf (ts:parser-logger parser) nil)
+    (is (string= "(module (pass_statement))"
+                 (ts:node-string (ts:tree-root-node (ts:parse-string parser "pass")))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Parse states and lookahead
@@ -516,6 +822,64 @@ RECORD, if given, is called with each offset and point requested."
       (ts:free copy)
       (signals ts:use-after-free (ts:cursor-node copy)))))
 
+(python-test cursor-reset-to
+  (let* ((root (root))
+         (a (ts:make-cursor root))
+         (b (ts:make-cursor (ts:node-child root 1))))
+    (ts:cursor-goto-first-child a)
+    (ts:cursor-goto-first-child a)
+    (ts:cursor-goto-next-sibling a)
+    (is (eq b (ts:cursor-reset-to b a)))
+    (is (ts:node-eq (ts:cursor-node a) (ts:cursor-node b)))
+    (is (string= "name" (ts:cursor-field-name b)))
+    (is (= 2 (ts:cursor-depth b)))
+    ;; B now walks the tree that A started on, independently of A.
+    (is (ts:cursor-goto-parent b))
+    (is (ts:cursor-goto-parent b))
+    (is (ts:node-eq root (ts:cursor-node b)))
+    (is (string= "identifier" (ts:node-type (ts:cursor-node a))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Trees: offsets and drawings
+
+(python-test root-node-with-offset
+  (let* ((tree (parse "x = 1"))
+         (plain (ts:tree-root-node tree))
+         (shifted (ts:tree-root-node-with-offset tree 100 (ts:make-point 7 4)))
+         (name (find-node shifted "identifier")))
+    (is (string= (ts:node-string plain) (ts:node-string shifted)))
+    (is (= 100 (ts:node-start-byte shifted)))
+    (is (= 105 (ts:node-end-byte shifted)))
+    (is (point= (ts:node-start-point shifted) 7 4))
+    (is (point= (ts:node-end-point shifted) 7 9))
+    (is (= 100 (ts:node-start-byte name)))
+    (is (= 101 (ts:node-end-byte name)))
+    (is (point= (ts:node-end-point name) 7 5))
+    (is (eq tree (ts:node-tree name)))))
+
+(python-test dot-graphs
+  (let ((graph (ts:tree-dot-graph (parse "x = 1"))))
+    (is (stringp graph))
+    (is (search "digraph" graph))
+    (is (search "identifier" graph))
+    (is (search "assignment" graph)))
+  (uiop:with-temporary-file (:pathname path :type "dot")
+    (is (equal path (ts:tree-dot-graph (parse "x = 1") path)))
+    (is (search "digraph" (uiop:read-file-string path))))
+  (signals file-error
+    (ts:tree-dot-graph (parse "x = 1") "/nonexistent-directory/tree.dot"))
+  ;; A parser logs its work while the option is on, and stops when it is off.
+  (uiop:with-temporary-file (:pathname path :type "dot")
+    (let ((parser (ts:make-parser *python*)))
+      (is (equal path (ts:parser-print-dot-graphs parser path)))
+      (ts:parse-string parser "x = 1")
+      (is (null (ts:parser-print-dot-graphs parser nil)))
+      (let ((logged (uiop:read-file-string path)))
+        (is (search "digraph" logged))
+        (ts:parse-string parser "y = 2")
+        (is (string= logged (uiop:read-file-string path))))
+      (ts:free parser))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Editing and incremental parsing
 
@@ -577,6 +941,55 @@ RECORD, if given, is called with each offset and point requested."
 
 ;;; ---------------------------------------------------------------------------
 ;;; Lifetime
+
+(test point-and-range-edit
+  ;; Five bytes are inserted at byte 4 of the first line.
+  (let ((edit (ts:make-input-edit :start-byte 4 :old-end-byte 4 :new-end-byte 9
+                                  :start-point (ts:make-point 0 4)
+                                  :old-end-point (ts:make-point 0 4)
+                                  :new-end-point (ts:make-point 0 9))))
+    ;; A position after the edit on the same line moves along.
+    (let ((point (ts:make-point 0 10)))
+      (multiple-value-bind (new-point new-byte) (ts:point-edit point 10 edit)
+        (is (point= new-point 0 15))
+        (is (= 15 new-byte))
+        (is (point= point 0 10))))      ; the argument is left alone
+    ;; One on a later line keeps its column.
+    (multiple-value-bind (new-point new-byte)
+        (ts:point-edit (ts:make-point 2 3) 40 edit)
+      (is (point= new-point 2 3))
+      (is (= 45 new-byte)))
+    ;; One before the edit does not move.
+    (multiple-value-bind (new-point new-byte)
+        (ts:point-edit (ts:make-point 0 2) 2 edit)
+      (is (point= new-point 0 2))
+      (is (= 2 new-byte)))
+    (let* ((range (ts:make-range :start-point (ts:make-point 0 6)
+                                 :end-point (ts:make-point 1 2)
+                                 :start-byte 6 :end-byte 20))
+           (edited (ts:range-edit range edit)))
+      (is (= 11 (ts:range-start-byte edited)))
+      (is (= 25 (ts:range-end-byte edited)))
+      (is (point= (ts:range-start-point edited) 0 11))
+      (is (point= (ts:range-end-point edited) 1 2))
+      (is (= 6 (ts:range-start-byte range)))
+      ;; A range that the insertion falls inside grows.
+      (let ((around (ts:range-edit (ts:make-range :start-point (ts:make-point 0 0)
+                                                  :end-point (ts:make-point 0 8)
+                                                  :start-byte 0 :end-byte 8)
+                                   edit)))
+        (is (= 0 (ts:range-start-byte around)))
+        (is (= 13 (ts:range-end-byte around)))
+        (is (point= (ts:range-end-point around) 0 13)))))
+  ;; A deletion that swallows a position pulls it back to the edit.
+  (let ((edit (ts:make-input-edit :start-byte 4 :old-end-byte 12 :new-end-byte 4
+                                  :start-point (ts:make-point 0 4)
+                                  :old-end-point (ts:make-point 0 12)
+                                  :new-end-point (ts:make-point 0 4))))
+    (multiple-value-bind (new-point new-byte)
+        (ts:point-edit (ts:make-point 0 8) 8 edit)
+      (is (point= new-point 0 4))
+      (is (= 4 new-byte)))))
 
 (python-test tree-copy-and-free
   (let* ((tree (parse "x = 1"))
@@ -675,6 +1088,47 @@ RECORD, if given, is called with each offset and point requested."
                                    :end-point (ts:make-point 2 0)))))
     (is (null (ts:query-matches query root :max-start-depth 0)))))
 
+(python-test query-containing-ranges
+  ;; *source* is:  def add(a, b):\n    return a + b\n\ntotal = add(1, 2)  # sum
+  (let ((query (ts:make-query *python* "(function_definition) @f (call) @c (identifier) @id"))
+        (root (root)))
+    (flet ((names (&rest options)
+             (mapcar #'ts:capture-name (apply #'ts:query-captures query root options))))
+      ;; The function definition spans bytes 0 to 31.  An ordinary range
+      ;; reports it when any part overlaps; a containing range only when all
+      ;; of it is inside.
+      (is (equal '("f" "id" "id" "id" "id" "id") (names :end-byte 31)))
+      (is (equal '("f" "id") (names :start-byte 4 :end-byte 7)))
+      (is (equal '("id") (names :containing-start-byte 4 :containing-end-byte 7)))
+      (is (equal '("f" "id" "id" "id" "id" "id")
+                 (names :containing-start-byte 0 :containing-end-byte 31)))
+      (is (equal '("id" "id" "id" "id" "id")
+                 (names :containing-start-byte 1 :containing-end-byte 31)))
+      ;; Only a start: everything from there to the end.
+      (is (equal '("id" "c" "id") (names :containing-start-byte 32)))
+      ;; Points work the same way.
+      (is (equal '("id" "id")
+                 (names :containing-start-point (ts:make-point 1 0)
+                        :containing-end-point (ts:make-point 2 0))))
+      (is (equal '("f" "id" "id")
+                 (names :start-point (ts:make-point 1 0)
+                        :end-point (ts:make-point 2 0))))
+      ;; Both kinds together: what touches line 1, if it fits in lines 1-2.
+      (is (equal '("id" "id")
+                 (names :start-point (ts:make-point 1 0)
+                        :end-point (ts:make-point 2 0)
+                        :containing-start-point (ts:make-point 1 0)
+                        :containing-end-point (ts:make-point 3 0)))))
+    ;; The setting does not leak into a cursor's next query.
+    (let ((cursor (ts:make-query-cursor)))
+      (ts:query-cursor-exec cursor query root
+                            :containing-start-byte 4 :containing-end-byte 7)
+      (is (= 1 (loop while (ts:query-cursor-next-match cursor) count t)))
+      (ts:query-cursor-exec cursor query root)
+      (is (= 9 (loop while (ts:query-cursor-next-match cursor) count t))))
+    (is (= 1 (length (ts:query-matches query root :containing-start-byte 4
+                                                  :containing-end-byte 7))))))
+
 (python-test query-predicates
   (flet ((ids (pattern &optional (source "alpha = 1; Beta = 2; alpha = Beta"))
            (mapcar #'second
@@ -704,6 +1158,274 @@ RECORD, if given, is called with each offset and point requested."
     ;; Predicates can be switched off.
     (is (= 2 (length (ts:query-matches query (root "alpha = Beta") :predicates nil))))
     (is (= 1 (length (ts:query-matches query (root "alpha = Beta")))))))
+
+(python-test query-progress
+  (let* ((root (root *long-source*))
+         (query (ts:make-query *python* "(identifier) @id"))
+         (everything (ts:query-captures query root)))
+    (is (= 14000 (length everything)))
+    ;; A progress function that never cancels changes nothing.
+    (let ((offsets '()))
+      (multiple-value-bind (captures cancelled)
+          (ts:query-captures query root :progress (lambda (offset)
+                                                    (push offset offsets)
+                                                    nil))
+        (is (= 14000 (length captures)))
+        (is (not cancelled))
+        (is (plusp (length offsets)))
+        (is (apply #'>= offsets))))
+    (multiple-value-bind (matches cancelled)
+        (ts:query-matches query root :progress (constantly nil))
+      (is (= 14000 (length matches)))
+      (is (not cancelled)))
+    (is (not (nth-value 1 (ts:query-matches query root))))))
+
+(python-test query-cancellation
+  (let* ((root (root *long-source*))
+         (query (ts:make-query *python* "(identifier) @id"))
+         (stop (lambda (offset) (> offset 20000))))
+    (multiple-value-bind (captures cancelled)
+        (ts:query-captures query root :progress stop)
+      (is (eq t cancelled))
+      (is (< 0 (length captures) 14000))
+      ;; What was found before the cancellation is what a full run finds first.
+      (is (every (lambda (capture)
+                   (< (ts:node-start-byte (ts:capture-node capture)) 40000))
+                 captures)))
+    (multiple-value-bind (matches cancelled)
+        (ts:query-matches query root :progress stop)
+      (is (eq t cancelled))
+      (is (< 0 (length matches) 14000)))
+    (let ((count 0))
+      (is (eq t (ts:do-query-matches (match query root :progress stop)
+                  (incf count))))
+      (is (< 0 count 14000)))
+    ;; The function is consulted every so often, not before every match, so
+    ;; even an immediate cancellation lets a few matches through.
+    (multiple-value-bind (matches cancelled)
+        (ts:query-matches query root :progress (constantly t))
+      (is (eq t cancelled))
+      (is (< (length matches) 1000)))
+    ;; The query is unaffected by an earlier cancellation.
+    (is (= 14000 (length (ts:query-captures query root))))
+    ;; An error in the progress function is signalled to the caller.
+    (signals division-by-zero
+      (ts:query-matches query root :progress (lambda (offset)
+                                               (declare (ignore offset))
+                                               (error 'division-by-zero))))
+    ;; A query run from inside another query's body keeps its own progress.
+    (let ((inner-total 0) (outer 0))
+      (is (eq t (ts:do-query-matches (match query root :progress stop)
+                  (when (< (incf outer) 3)
+                    (incf inner-total
+                          (length (ts:query-matches query (root "a = b"))))))))
+      (is (= 4 inner-total)))))
+
+(python-test query-cursor
+  (let* ((root (root))
+         (query (ts:make-query *python* "(identifier) @id"))
+         (cursor (ts:make-query-cursor)))
+    (is (null (ts:query-cursor-query cursor)))
+    (signals error (ts:query-cursor-next-match cursor))
+    (is (eq cursor (ts:query-cursor-exec cursor query root)))
+    (is (eq query (ts:query-cursor-query cursor)))
+    ;; Matches come one at a time.
+    (let ((first (ts:query-cursor-next-match cursor))
+          (second (ts:query-cursor-next-match cursor)))
+      (is (ts:query-match-p first))
+      (is (string= "add" (ts:node-text (ts:match-capture first "id"))))
+      (is (string= "a" (ts:node-text (ts:match-capture second "id")))))
+    (is (= 5 (loop while (ts:query-cursor-next-match cursor) count t)))
+    (is (null (ts:query-cursor-next-match cursor)))
+    (is (not (ts:query-cursor-cancelled-p cursor)))
+    (is (not (ts:query-cursor-exceeded-match-limit-p cursor)))
+    ;; The cursor can be reused, and a range does not carry over.
+    (ts:query-cursor-exec cursor query root :start-byte 32)
+    (is (= 2 (loop while (ts:query-cursor-next-match cursor) count t)))
+    (ts:query-cursor-exec cursor query root)
+    (multiple-value-bind (capture match) (ts:query-cursor-next-capture cursor)
+      (is (string= "id" (ts:capture-name capture)))
+      (is (string= "add" (ts:node-text (ts:capture-node capture))))
+      (is (ts:query-match-p match))
+      (is (eq capture (first (ts:match-captures match)))))
+    (is (= 6 (loop while (ts:query-cursor-next-capture cursor) count t)))
+    ;; Predicates are applied, or not.
+    (let ((picky (ts:make-query *python* "((identifier) @id (#eq? @id \"total\"))")))
+      (ts:query-cursor-exec cursor picky root)
+      (is (string= "total" (ts:node-text
+                            (ts:match-capture (ts:query-cursor-next-match cursor)
+                                              "id"))))
+      (is (null (ts:query-cursor-next-match cursor)))
+      (ts:query-cursor-exec cursor picky root)
+      (is (= 7 (loop while (ts:query-cursor-next-match cursor :predicates nil)
+                     count t))))
+    (ts:free cursor)
+    (signals ts:use-after-free (ts:query-cursor-exec cursor query root))))
+
+(python-test query-cursor-match-limit
+  (let ((cursor (ts:make-query-cursor)))
+    (is (= #xFFFFFFFF (ts:query-cursor-match-limit cursor)))
+    (setf (ts:query-cursor-match-limit cursor) 32)
+    (is (= 32 (ts:query-cursor-match-limit cursor))))
+  ;; A pattern that keeps many matches in progress at once: every pair of an
+  ;; element with some later element of one long list.
+  (let* ((source (format nil "x = [~{~D~^, ~}]" (loop for i below 60 collect i)))
+         (root (root source))
+         (query (ts:make-query *python* "(list (integer) @a (integer) @b)")))
+    (multiple-value-bind (matches cancelled exceeded) (ts:query-matches query root)
+      (is (= (/ (* 60 59) 2) (length matches)))
+      (is (not cancelled))
+      (is (not exceeded)))
+    (multiple-value-bind (matches cancelled exceeded)
+        (ts:query-matches query root :match-limit 4)
+      (is (< (length matches) (/ (* 60 59) 2)))
+      (is (not cancelled))
+      (is (eq t exceeded)))
+    (is (eq t (nth-value 2 (ts:query-captures query root :match-limit 4))))
+    (is (eq t (nth-value 1 (ts:do-query-matches (match query root :match-limit 4)))))
+    (let ((cursor (ts:make-query-cursor)))
+      (ts:query-cursor-exec cursor query root :match-limit 4)
+      (loop while (ts:query-cursor-next-match cursor))
+      (is (ts:query-cursor-exceeded-match-limit-p cursor)))))
+
+(python-test query-cursor-remove-match
+  ;; Dropping a match as soon as its first capture is seen suppresses the
+  ;; rest of its captures.
+  (let* ((root (root "f(1, 2)"))
+         (query (ts:make-query
+                 *python* "(call function: (_) @fn arguments: (argument_list (_) @first (_) @second))"))
+         (cursor (ts:make-query-cursor)))
+    (ts:query-cursor-exec cursor query root)
+    (is (equal '("fn" "first" "second")
+               (loop for capture = (ts:query-cursor-next-capture cursor)
+                     while capture
+                     collect (ts:capture-name capture))))
+    (ts:query-cursor-exec cursor query root)
+    (multiple-value-bind (capture match) (ts:query-cursor-next-capture cursor)
+      (is (string= "fn" (ts:capture-name capture)))
+      (is (eq cursor (ts:query-cursor-remove-match cursor match))))
+    (is (null (ts:query-cursor-next-capture cursor)))
+    ;; A match id works as well.
+    (ts:query-cursor-exec cursor query root)
+    (ts:query-cursor-remove-match
+     cursor (ts:match-id (nth-value 1 (ts:query-cursor-next-capture cursor))))
+    (is (null (ts:query-cursor-next-capture cursor)))))
+
+(python-test query-cursor-progress
+  (let* ((root (root *long-source*))
+         (query (ts:make-query *python* "(identifier) @id"))
+         (cursor (ts:make-query-cursor)))
+    (ts:query-cursor-exec cursor query root
+                          :progress (lambda (offset) (> offset 20000)))
+    (is (< 0 (loop while (ts:query-cursor-next-match cursor) count t) 14000))
+    (is (eq t (ts:query-cursor-cancelled-p cursor)))
+    ;; A new run starts with a clean slate.
+    (ts:query-cursor-exec cursor query root)
+    (is (not (ts:query-cursor-cancelled-p cursor)))
+    (is (= 14000 (loop while (ts:query-cursor-next-match cursor) count t)))
+    (ts:query-cursor-exec cursor query root
+                          :progress (lambda (offset)
+                                      (declare (ignore offset))
+                                      (error 'division-by-zero)))
+    (signals division-by-zero
+      (loop while (ts:query-cursor-next-match cursor)))))
+
+(python-test query-guaranteed-step
+  ;; Every function definition has a name, so once the pattern's first step
+  ;; has matched, the step at the identifier is certain to match too.
+  (let ((query (ts:make-query *python* "(function_definition name: (identifier) @name)")))
+    (is (not (ts:query-pattern-guaranteed-at-step-p query 0)))
+    (is (eq t (ts:query-pattern-guaranteed-at-step-p query 27))))
+  ;; A call's function need not be an identifier, so nothing is certain here.
+  (let ((query (ts:make-query *python* "(call function: (identifier) @f)")))
+    (is (not (ts:query-pattern-guaranteed-at-step-p query 16)))))
+
+(python-test query-copy
+  (let* ((query (ts:make-query *python* "((identifier) @id (#eq? @id \"add\")) (comment) @c"))
+         (copy (ts:query-copy query)))
+    (is (not (eq query copy)))
+    (is (eq *python* (ts:query-language copy)))
+    (is (string= (ts:query-source query) (ts:query-source copy)))
+    (is (= 2 (ts:query-pattern-count copy)))
+    (is (equal (ts:query-capture-names query) (ts:query-capture-names copy)))
+    (is (equal (ts:query-predicates query 0) (ts:query-predicates copy 0)))
+    ;; The copy applies the same predicates.
+    (is (equal '(("id" "add") ("id" "add") ("c" "# sum"))
+               (capture-texts (ts:query-captures copy (root)))))
+    ;; Changing one leaves the other alone.
+    (ts:query-disable-pattern copy 1)
+    (is (= 2 (length (ts:query-captures copy (root)))))
+    (is (= 3 (length (ts:query-captures query (root)))))
+    ;; The copy outlives the original.
+    (ts:free query)
+    (is (= 2 (length (ts:query-captures copy (root)))))))
+
+(python-test query-properties
+  (flet ((describe-properties (properties)
+           (mapcar (lambda (property)
+                     (list (ts:property-key property) (ts:property-value property)
+                           (ts:property-capture property)
+                           (ts:property-negated property)))
+                   properties)))
+    (let ((query (ts:make-query *python* "
+((string) @injection.content
+ (#set! injection.language \"regex\")
+ (#set! injection.combined))
+((identifier) @variable
+ (#is-not? local)
+ (#is? kind \"name\")
+ (#eq? @variable \"x\"))
+((comment) @c (#set! @c priority \"105\") (#is? @c documented))
+(integer) @number")))
+      (is (every #'ts:query-property-p (ts:query-property-settings query 0)))
+      (is (equal '(("injection.language" "regex" nil nil)
+                   ("injection.combined" nil nil nil))
+                 (describe-properties (ts:query-property-settings query 0))))
+      (is (null (ts:query-property-predicates query 0)))
+      ;; Assertions, in the order written; ordinary predicates are left out.
+      (is (null (ts:query-property-settings query 1)))
+      (is (equal '(("local" nil nil t) ("kind" "name" nil nil))
+                 (describe-properties (ts:query-property-predicates query 1))))
+      ;; A property may be attached to a capture.
+      (is (equal '(("priority" "105" "c" nil))
+                 (describe-properties (ts:query-property-settings query 2))))
+      (is (equal '(("documented" nil "c" nil))
+                 (describe-properties (ts:query-property-predicates query 2))))
+      ;; A pattern without any.
+      (is (null (ts:query-property-settings query 3)))
+      (is (null (ts:query-property-predicates query 3)))
+      ;; They are still in the raw predicate list, and do not filter matches.
+      (is (= 3 (length (ts:query-predicates query 1))))
+      (is (equal '("x") (mapcar (lambda (capture)
+                                  (ts:node-text (ts:capture-node capture)))
+                                (ts:query-captures query (root "x = y")))))
+      ;; A copy has the same properties.
+      (is (equal (describe-properties (ts:query-property-settings query 0))
+                 (describe-properties
+                  (ts:query-property-settings (ts:query-copy query) 0))))))
+  ;; The capture may come after the key.
+  (let ((query (ts:make-query *python* "((comment) @c (#set! priority @c \"1\"))")))
+    (let ((property (first (ts:query-property-settings query 0))))
+      (is (string= "priority" (ts:property-key property)))
+      (is (string= "1" (ts:property-value property)))
+      (is (string= "c" (ts:property-capture property)))))
+  ;; Malformed uses are reported when the properties are asked for.
+  (dolist (source '("((comment) @c (#set!))"
+                    "((comment) @c (#set! @c))"
+                    "((comment) @c (#set! a b c))"
+                    "((comment) @c (#is? @c @c local))"))
+    (let ((query (ts:make-query *python* source)))
+      (signals ts:query-syntax-error
+        (ts:query-property-settings query 0)
+        (ts:query-property-predicates query 0))))
+  (let ((e (handler-case
+               (ts:query-property-settings
+                (ts:make-query *python* (format nil "(integer) @n~%((comment) @c (#set! a b c))"))
+                1)
+             (ts:query-syntax-error (e) e))))
+    (is (eq :predicate (ts:query-error-kind e)))
+    (is (= 13 (ts:query-error-offset e)))
+    (is (search "#set! takes a key" (princ-to-string e)))))
 
 (python-test query-custom-predicate
   (let ((ts:*predicate-handlers* (let ((table (make-hash-table :test 'equal)))

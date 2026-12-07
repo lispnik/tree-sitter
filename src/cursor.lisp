@@ -34,6 +34,13 @@ moves above the node it was created on."))
   (setf (slot-value cursor 'tree) (ffi:node-owner node))
   cursor)
 
+(defun cursor-reset-to (cursor other)
+  "Move CURSOR to the position of the cursor OTHER, including the node OTHER
+started on.  Unlike CURSOR-COPY this allocates nothing.  Returns CURSOR."
+  (ffi:ts-tree-cursor-reset-to (cursor-pointer cursor) (cursor-pointer other))
+  (setf (slot-value cursor 'tree) (cursor-tree other))
+  cursor)
+
 (defun cursor-node (cursor)
   "The node CURSOR is on."
   (adopt (ffi:ts-tree-cursor-current-node (cursor-pointer cursor))

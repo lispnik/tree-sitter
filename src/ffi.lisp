@@ -48,6 +48,7 @@ separated) are searched first.")
 (defconstant +min-compatible-language-version+ 13)
 
 (cffi:defcenum input-encoding :utf8 :utf16le :utf16be :custom)
+(cffi:defcenum log-type :parse :lex)
 (cffi:defcenum symbol-type :regular :anonymous :supertype :auxiliary)
 (cffi:defcenum quantifier :zero :zero-or-one :zero-or-more :one :one-or-more)
 (cffi:defcenum predicate-step-type :done :capture :string)
@@ -138,13 +139,17 @@ owns the underlying tree (so that the tree outlives its nodes)."
   (type :int)
   (value-id :uint32))
 
-;; TSInput and TSParseOptions are passed by value to the parser.  From Lisp
+;; TSInput, TSParseOptions and TSLogger are passed by value to the parser.  From Lisp
 ;; they are given as property lists of slot names and values.
 (cffi:defcstruct ts-input
   (payload :pointer)
   (read-function :pointer)
   (encoding :int)
   (decode :pointer))
+
+(cffi:defcstruct ts-logger
+  (payload :pointer)
+  (log-function :pointer))
 
 (cffi:defcstruct ts-parse-options
   (payload :pointer)
@@ -154,6 +159,14 @@ owns the underlying tree (so that the tree outlives its nodes)."
   (payload :pointer)
   (current-byte-offset :uint32)
   (has-error :bool))
+
+(cffi:defcstruct ts-query-cursor-options
+  (payload :pointer)
+  (progress-callback :pointer))
+
+(cffi:defcstruct ts-query-cursor-state
+  (payload :pointer)
+  (current-byte-offset :uint32))
 
 (cffi:defcstruct ts-language-metadata
   (major-version :uint8)
@@ -262,8 +275,8 @@ owns the underlying tree (so that the tree outlives its nodes)."
 ;;; ---------------------------------------------------------------------------
 ;;; DEFTS: define a binding for one C function.
 ;;;
-;;; Type shorthands: NODE, POINT, CURSOR-VALUE, INPUT and PARSE-OPTIONS are
-;;; the by-value structs;
+;;; Type shorthands: NODE, POINT, CURSOR-VALUE, INPUT, PARSE-OPTIONS and
+;;; LOGGER are the by-value structs;
 ;;; :U16, :U32 and :BOOL are small scalars; :STRING is a borrowed const char*.
 ;;;
 ;;; libffi stores every integral return value as a full machine word, while
@@ -278,7 +291,8 @@ owns the underlying tree (so that the tree outlives its nodes)."
       (point '(:struct ts-point))
       (cursor-value '(:struct ts-tree-cursor))
       (input '(:struct ts-input))
-      (parse-options '(:struct ts-parse-options))))
+      (parse-options '(:struct ts-parse-options))
+      (logger '(:struct ts-logger))))
 
   (defun plain-type (type)
     (or (by-value-type type)
@@ -348,6 +362,7 @@ owns the underlying tree (so that the tree outlives its nodes)."
 (defts "ts_parser_parse_with_options" :pointer
   (self :pointer) (old-tree :pointer) (input input) (options parse-options))
 (defts "ts_parser_reset" :void (self :pointer))
+(defts "ts_parser_set_logger" :void (self :pointer) (logger logger))
 (defts "ts_parser_print_dot_graphs" :void (self :pointer) (fd :int))
 
 ;;; ---------------------------------------------------------------------------
@@ -416,6 +431,8 @@ owns the underlying tree (so that the tree outlives its nodes)."
   (self node) (start point) (end point))
 (defts "ts_node_edit" :void (self :pointer) (edit :pointer))
 (defts "ts_node_eq" :bool (self node) (other node))
+(defts "ts_point_edit" :void (point :pointer) (point-byte :pointer) (edit :pointer))
+(defts "ts_range_edit" :void (range :pointer) (edit :pointer))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Tree cursor.  Cursors are handled as pointers to a heap allocated
@@ -452,6 +469,7 @@ owns the underlying tree (so that the tree outlives its nodes)."
   (language :pointer) (source :pointer) (source-len :uint32)
   (error-offset :pointer) (error-type :pointer))
 (defts "ts_query_delete" :void (self :pointer))
+(defts "ts_query_copy" :pointer (self :pointer))
 (defts "ts_query_pattern_count" :u32 (self :pointer))
 (defts "ts_query_capture_count" :u32 (self :pointer))
 (defts "ts_query_string_count" :u32 (self :pointer))
@@ -476,12 +494,18 @@ owns the underlying tree (so that the tree outlives its nodes)."
 (defts "ts_query_cursor_new" :pointer)
 (defts "ts_query_cursor_delete" :void (self :pointer))
 (defts "ts_query_cursor_exec" :void (self :pointer) (query :pointer) (node node))
+(defts "ts_query_cursor_exec_with_options" :void
+  (self :pointer) (query :pointer) (node node) (query-options :pointer))
 (defts "ts_query_cursor_did_exceed_match_limit" :bool (self :pointer))
 (defts "ts_query_cursor_match_limit" :u32 (self :pointer))
 (defts "ts_query_cursor_set_match_limit" :void (self :pointer) (limit :uint32))
 (defts "ts_query_cursor_set_byte_range" :bool
   (self :pointer) (start-byte :uint32) (end-byte :uint32))
 (defts "ts_query_cursor_set_point_range" :bool
+  (self :pointer) (start-point point) (end-point point))
+(defts "ts_query_cursor_set_containing_byte_range" :bool
+  (self :pointer) (start-byte :uint32) (end-byte :uint32))
+(defts "ts_query_cursor_set_containing_point_range" :bool
   (self :pointer) (start-point point) (end-point point))
 (defts "ts_query_cursor_next_match" :bool (self :pointer) (match :pointer))
 (defts "ts_query_cursor_remove_match" :void (self :pointer) (match-id :uint32))
@@ -495,6 +519,7 @@ owns the underlying tree (so that the tree outlives its nodes)."
 
 (defts "ts_language_copy" :pointer (self :pointer))
 (defts "ts_language_delete" :void (self :pointer))
+(defts "ts_language_is_parseable" :bool (self :pointer))
 (defts "ts_language_symbol_count" :u32 (self :pointer))
 (defts "ts_language_state_count" :u32 (self :pointer))
 (defts "ts_language_symbol_for_name" :u16

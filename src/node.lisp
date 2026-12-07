@@ -78,7 +78,7 @@ attached, as happens after TREE-EDIT."
       (error 'missing-source :tree tree))
     (babel:octets-to-string source :start (min (node-start-byte node) (length source))
                                    :end (min (node-end-byte node) (length source))
-                                   :encoding :utf-8)))
+                                   :encoding (tree-encoding tree))))
 
 (defun node-string (node)
   "The S-expression tree-sitter prints for NODE, as a string."

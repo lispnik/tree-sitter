@@ -100,6 +100,17 @@ Languages are cached: loading the same name twice returns the same object."
                 (check-language-version language)
                 (setf (gethash name *languages*) language))))))))
 
+(defun language-copy (language)
+  "Another reference to LANGUAGE, as a new LANGUAGE object.  Grammars loaded
+from shared libraries live for the whole session, so this is only needed to
+manage the lifetime of languages that the C library reference counts.  The
+reference is dropped when the copy is garbage collected."
+  (let* ((pointer (ffi:ts-language-copy (language-pointer language)))
+         (copy (make-instance 'language :pointer pointer
+                                        :name (language-name language))))
+    (trivial-garbage:finalize copy (lambda () (ffi:ts-language-delete pointer)))
+    copy))
+
 (defun ensure-language (designator)
   "Coerce DESIGNATOR, a LANGUAGE or a language name, to a LANGUAGE."
   (if (typep designator 'language)
@@ -137,6 +148,11 @@ the grammar does not record one (ABI versions before 15)."
                                  ffi::patch-version)
                                 metadata (:struct ffi:ts-language-metadata))
         (list ffi::major-version ffi::minor-version ffi::patch-version)))))
+
+(defun language-parseable-p (language)
+  "True if LANGUAGE can be given to a parser.  A language taken from a tree
+can always be used to inspect that tree, but not always to parse with."
+  (ffi:ts-language-is-parseable (language-pointer language)))
 
 (defun language-symbol-count (language)
   "Number of distinct node types in the grammar."

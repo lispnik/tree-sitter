@@ -115,6 +115,15 @@ SOURCE is not a valid query for the language."
           (make-instance 'query :pointer pointer :language language :source source
                                 :capture-names names :predicates predicates))))))
 
+(defun query-copy (query)
+  "An independent copy of QUERY.  Disabling a capture or pattern in one does
+not affect the other."
+  (make-instance 'query :pointer (ffi:ts-query-copy (pointer query))
+                        :language (query-language query)
+                        :source (query-source query)
+                        :capture-names (%capture-names query)
+                        :predicates (%predicates query)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Inspection
 
@@ -150,6 +159,60 @@ SOURCE is not a valid query for the language."
 string or a list (:CAPTURE NAME)."
   (aref (%predicates query) pattern-index))
 
+(defstruct (query-property (:conc-name property-)
+                           (:constructor make-query-property
+                               (key value capture negated)))
+  "A property named in a query by #set!, #is? or #is-not?: its KEY, its VALUE
+if one was given, and the name of the CAPTURE it was attached to, if any.
+NEGATED is true for a property that #is-not? says must not hold."
+  (key "" :type string :read-only t)
+  (value nil :type (or null string) :read-only t)
+  (capture nil :type (or null string) :read-only t)
+  (negated nil :read-only t))
+
+(defun parse-property (query pattern-index predicate negated)
+  "The QUERY-PROPERTY that PREDICATE, a (NAME ARGUMENT...) list, describes."
+  (destructuring-bind (name &rest arguments) predicate
+    (let ((strings (remove-if-not #'stringp arguments))
+          (captures (remove-if #'stringp arguments)))
+      (unless (and (<= 1 (length strings) 2) (<= (length captures) 1))
+        (error 'query-syntax-error
+               :kind :predicate
+               :detail (format nil "#~A takes a key, an optional value and an ~
+                                    optional capture" name)
+               :offset (length (babel:octets-to-string
+                                (string-octets (query-source query))
+                                :end (query-pattern-start-byte query pattern-index)
+                                :encoding :utf-8))
+               :source (query-source query)))
+      (make-query-property (first strings) (second strings)
+                           (second (first captures)) negated))))
+
+(defun query-property-settings (query pattern-index)
+  "The properties that the pattern at PATTERN-INDEX sets with #set!, as a list
+of QUERY-PROPERTY objects.  For example (#set! injection.language \"html\")
+gives a property with the key \"injection.language\" and the value \"html\".
+
+Tree-sitter gives these no meaning of its own: they are how a query passes
+information about a pattern to the program that runs it."
+  (loop for predicate in (query-predicates query pattern-index)
+        when (string= "set!" (first predicate))
+          collect (parse-property query pattern-index predicate nil)))
+
+(defun query-property-predicates (query pattern-index)
+  "The properties that the pattern at PATTERN-INDEX tests with #is? and
+#is-not?, as a list of QUERY-PROPERTY objects.  PROPERTY-NEGATED is true for
+those from #is-not?.
+
+These are assertions for the program running the query to check, such as
+(#is-not? local) in highlighting queries.  They are not applied when a query
+is run, unless a handler is defined for them with DEFINE-PREDICATE."
+  (loop for predicate in (query-predicates query pattern-index)
+        for name = (first predicate)
+        when (or (string= "is?" name) (string= "is-not?" name))
+          collect (parse-property query pattern-index predicate
+                                  (string= "is-not?" name))))
+
 (defun query-pattern-start-byte (query pattern-index)
   "Byte offset in the query source at which the pattern starts."
   (ffi:ts-query-start-byte-for-pattern (pointer query) pattern-index))
@@ -165,6 +228,12 @@ string or a list (:CAPTURE NAME)."
 (defun query-pattern-non-local-p (query pattern-index)
   "True if the pattern can match across several sibling subtrees."
   (ffi:ts-query-is-pattern-non-local (pointer query) pattern-index))
+
+(defun query-pattern-guaranteed-at-step-p (query byte-offset)
+  "True if, once matching has reached the step at BYTE-OFFSET of the query
+source, the rest of that pattern is certain to match.  Tools use this to
+report a match before it is complete."
+  (ffi:ts-query-is-pattern-guaranteed-at-step (pointer query) byte-offset))
 
 (defun query-disable-capture (query name)
   "Stop QUERY from reporting the capture NAME.  This cannot be undone."
@@ -250,31 +319,144 @@ without a handler, such as #set!, accept every match.")
                    (apply handler match arguments))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Execution
+;;; Query cursors
+;;;
+;;; A query cursor runs a query and hands out its results one at a time.
+;;; QUERY-MATCHES and QUERY-CAPTURES below are built on it and are what most
+;;; callers want; use a cursor directly to stop early, to reuse the cursor's
+;;; memory across many queries, or to steer the search with
+;;; QUERY-CURSOR-REMOVE-MATCH.
 
 (defconstant +u32-max+ #xFFFFFFFF)
 
-(defun call-with-query-cursor (function query node
-                               &key start-byte end-byte start-point end-point
-                                 match-limit max-start-depth)
-  (let ((cursor (ffi:ts-query-cursor-new)))
-    (unwind-protect
-         (progn
-           (when (or start-byte end-byte)
-             (ffi:ts-query-cursor-set-byte-range
-              cursor (or start-byte 0) (or end-byte +u32-max+)))
-           (when (or start-point end-point)
-             (ffi:ts-query-cursor-set-point-range
-              cursor
-              (or start-point (make-point 0 0))
-              (or end-point (make-point +u32-max+ +u32-max+))))
-           (when match-limit
-             (ffi:ts-query-cursor-set-match-limit cursor match-limit))
-           (when max-start-depth
-             (ffi:ts-query-cursor-set-max-start-depth cursor max-start-depth))
-           (ffi:ts-query-cursor-exec cursor (pointer query) (live node))
-           (funcall function cursor))
-      (ffi:ts-query-cursor-delete cursor))))
+(defstruct (query-progress (:conc-name progress-))
+  (function nil)
+  (cancelled nil)
+  (condition nil))                      ; error raised inside the callback
+
+(defvar *query-progress* nil
+  "The QUERY-PROGRESS of the query cursor being advanced on this thread.")
+
+(cffi:defcallback query-progress :bool ((state :pointer))
+  (let ((progress *query-progress*))
+    (and progress
+         ;; An error must not unwind through the C library, so it is kept and
+         ;; signalled again once the cursor has returned.
+         (handler-case
+             (when (funcall (the function (progress-function progress))
+                            (cffi:foreign-slot-value
+                             state '(:struct ffi:ts-query-cursor-state)
+                             'ffi::current-byte-offset))
+               (setf (progress-cancelled progress) t))
+           (error (condition)
+             (setf (progress-condition progress) condition)
+             t)))))
+
+(defclass query-cursor (foreign-object)
+  ((options :initform (cffi:foreign-alloc '(:struct ffi:ts-query-cursor-options))
+            :reader %cursor-options
+            :documentation "C options block; must outlive a running query.")
+   (query :initform nil :reader query-cursor-query
+          :documentation "The QUERY being run, or NIL before the first one.")
+   (owner :initform nil :accessor %cursor-owner
+          :documentation "The tree being searched.")
+   (progress :initform nil :accessor %cursor-progress))
+  (:documentation "Runs queries and iterates over their matches.  A cursor
+can be reused for any number of queries, one after another."))
+
+(defmethod destructor ((cursor query-cursor))
+  (let ((options (%cursor-options cursor)))
+    (lambda (pointer)
+      (ffi:ts-query-cursor-delete pointer)
+      (cffi:foreign-free options))))
+
+(defun make-query-cursor ()
+  "A new query cursor.  Start a query on it with QUERY-CURSOR-EXEC."
+  (make-instance 'query-cursor :pointer (ffi:ts-query-cursor-new)))
+
+(defun query-cursor-match-limit (cursor)
+  "The most in-progress matches CURSOR keeps at once.  By default there is no
+limit, which is reported as the largest 32 bit integer."
+  (ffi:ts-query-cursor-match-limit (pointer cursor)))
+
+(defun (setf query-cursor-match-limit) (limit cursor)
+  "Bound the number of in-progress matches of CURSOR.  When the bound is hit
+the earliest match is dropped; see QUERY-CURSOR-EXCEEDED-MATCH-LIMIT-P."
+  (ffi:ts-query-cursor-set-match-limit (pointer cursor) limit)
+  limit)
+
+(defun query-cursor-exceeded-match-limit-p (cursor)
+  "True if CURSOR has dropped matches of the current query because it ran
+into its match limit, so that the results are incomplete."
+  (ffi:ts-query-cursor-did-exceed-match-limit (pointer cursor)))
+
+(defun query-cursor-cancelled-p (cursor)
+  "True if the progress function of the current query cancelled it."
+  (let ((progress (%cursor-progress cursor)))
+    (and progress (progress-cancelled progress))))
+
+(defun query-cursor-exec (cursor query node
+                          &key start-byte end-byte start-point end-point
+                            containing-start-byte containing-end-byte
+                            containing-start-point containing-end-point
+                            match-limit max-start-depth progress)
+  "Start running QUERY on NODE with CURSOR, abandoning any query it was
+running.  Fetch the results with QUERY-CURSOR-NEXT-MATCH or
+QUERY-CURSOR-NEXT-CAPTURE.  Returns CURSOR.
+
+START-BYTE/END-BYTE or START-POINT/END-POINT restrict the search to a part of
+the document: a match is reported if any of it lies in that range.
+CONTAINING-START-BYTE/CONTAINING-END-BYTE or CONTAINING-START-POINT/
+CONTAINING-END-POINT are stricter: a match is reported only if all of its
+nodes lie wholly inside that range.  The two kinds can be combined, for
+example to find the matches that touch one line but do not reach outside the
+screenful around it.
+
+MATCH-LIMIT bounds the number of in-progress matches and MAX-START-DEPTH how
+far below NODE a match may begin; without them the cursor's earlier settings
+stay in force.
+
+PROGRESS, if given, is a function that is called every so often with the byte
+offset the search has reached.  If it returns true the query is cancelled:
+no further results are produced and QUERY-CURSOR-CANCELLED-P becomes true."
+  (let ((pointer (pointer cursor))
+        (options (%cursor-options cursor)))
+    ;; Ranges are reset on every run so that a reused cursor does not inherit
+    ;; them from the previous query.
+    (ffi:ts-query-cursor-set-byte-range pointer
+                                        (or start-byte 0) (or end-byte +u32-max+))
+    (ffi:ts-query-cursor-set-point-range
+     pointer
+     (or start-point (make-point 0 0))
+     (or end-point (make-point +u32-max+ +u32-max+)))
+    ;; An end of zero means that the containing range is unbounded.
+    (ffi:ts-query-cursor-set-containing-byte-range
+     pointer (or containing-start-byte 0) (or containing-end-byte 0))
+    (ffi:ts-query-cursor-set-containing-point-range
+     pointer
+     (or containing-start-point (make-point 0 0))
+     (or containing-end-point (make-point 0 0)))
+    (when match-limit
+      (ffi:ts-query-cursor-set-match-limit pointer match-limit))
+    (when max-start-depth
+      (ffi:ts-query-cursor-set-max-start-depth pointer max-start-depth))
+    (setf (slot-value cursor 'query) query
+          (%cursor-owner cursor) (ffi:node-owner node)
+          (%cursor-progress cursor)
+          (and progress (make-query-progress :function (as-function progress))))
+    (cond (progress
+           (setf (cffi:foreign-slot-value
+                  options '(:struct ffi:ts-query-cursor-options) 'ffi::payload)
+                 (cffi:null-pointer)
+                 (cffi:foreign-slot-value
+                  options '(:struct ffi:ts-query-cursor-options)
+                  'ffi::progress-callback)
+                 (cffi:callback query-progress))
+           (ffi:ts-query-cursor-exec-with-options pointer (pointer query)
+                                                  (live node) options))
+          (t
+           (ffi:ts-query-cursor-exec pointer (pointer query) (live node))))
+    cursor))
 
 (defun read-match (c-match query owner)
   (cffi:with-foreign-slots ((ffi::id ffi::pattern-index ffi::capture-count
@@ -290,44 +472,131 @@ without a handler, such as #set!, accept every match.")
            collect (make-capture (aref names index) index
                                  (adopt (ffi:read-node c-capture) owner))))))
 
+(defun advance-cursor (cursor advance)
+  "Call ADVANCE, a function that steps the C cursor, with the cursor's
+progress function in effect.  Returns what ADVANCE returns."
+  (let ((query (or (query-cursor-query cursor)
+                   (error "~S is not running a query; call QUERY-CURSOR-EXEC first."
+                          cursor)))
+        (*query-progress* (%cursor-progress cursor)))
+    (pointer query)                     ; the query must not have been freed
+    (pointer (%cursor-owner cursor))    ; nor the tree
+    (prog1 (funcall advance)
+      (let ((condition (and *query-progress*
+                            (progress-condition *query-progress*))))
+        (when condition
+          (setf (progress-condition *query-progress*) nil)
+          (error condition))))))
+
+(defun query-cursor-next-match (cursor &key (predicates t))
+  "The next QUERY-MATCH of the query CURSOR is running, or NIL when there are
+no more.  Matches that fail the query's text predicates are skipped unless
+PREDICATES is false."
+  (let ((query (query-cursor-query cursor))
+        (pointer (pointer cursor)))
+    (cffi:with-foreign-object (c-match '(:struct ffi:ts-query-match))
+      (loop
+        (unless (advance-cursor
+                 cursor
+                 (lambda () (ffi:ts-query-cursor-next-match pointer c-match)))
+          (return nil))
+        (let ((match (read-match c-match query (%cursor-owner cursor))))
+          (when (or (not predicates)
+                    (match-satisfies-predicates-p query match))
+            (return match)))))))
+
+(defun query-cursor-next-capture (cursor &key (predicates t))
+  "The next CAPTURE of the query CURSOR is running, in document order, or NIL
+when there are no more.  The second value is the QUERY-MATCH the capture
+belongs to, which may still be incomplete.  Captures of matches that fail the
+query's text predicates are skipped unless PREDICATES is false."
+  (let ((query (query-cursor-query cursor))
+        (pointer (pointer cursor)))
+    (cffi:with-foreign-objects ((c-match '(:struct ffi:ts-query-match))
+                                (capture-index :uint32))
+      (loop
+        (unless (advance-cursor
+                 cursor
+                 (lambda ()
+                   (ffi:ts-query-cursor-next-capture pointer c-match
+                                                     capture-index)))
+          (return nil))
+        (let ((match (read-match c-match query (%cursor-owner cursor))))
+          (when (or (not predicates)
+                    (match-satisfies-predicates-p query match))
+            (return (values (nth (cffi:mem-ref capture-index :uint32)
+                                 (match-captures match))
+                            match))))))))
+
+(defun query-cursor-remove-match (cursor match)
+  "Tell CURSOR to produce no more captures for MATCH, a QUERY-MATCH or a match
+id.  This is for use with QUERY-CURSOR-NEXT-CAPTURE, when a match has been
+rejected before all of its captures were seen."
+  (ffi:ts-query-cursor-remove-match (pointer cursor)
+                                    (if (query-match-p match)
+                                        (match-id match)
+                                        match))
+  cursor)
+
+;;; ---------------------------------------------------------------------------
+;;; Running a query in one go
+
+(defun query-run-status (cursor)
+  "The values that tell a caller whether its results are complete."
+  (values (query-cursor-cancelled-p cursor)
+          (query-cursor-exceeded-match-limit-p cursor)))
+
 (defun map-query-matches (function query node &rest options
                           &key (predicates t) &allow-other-keys)
   "Call FUNCTION on each QUERY-MATCH of QUERY within NODE.  See QUERY-MATCHES
-for the keyword arguments."
-  (let ((owner (ffi:node-owner node))
-        (options (copy-list options)))
+for the keyword arguments.  Returns two values: true if the query was
+cancelled, and true if it ran into its match limit."
+  (let ((options (copy-list options)))
     (remf options :predicates)
-    (apply #'call-with-query-cursor
-           (lambda (cursor)
-             (cffi:with-foreign-object (c-match '(:struct ffi:ts-query-match))
-               (loop while (ffi:ts-query-cursor-next-match cursor c-match)
-                     do (let ((match (read-match c-match query owner)))
-                          (when (or (not predicates)
-                                    (match-satisfies-predicates-p query match))
-                            (funcall function match))))))
-           query node options))
-  (values))
+    (with-freeing ((cursor (make-query-cursor)))
+      (apply #'query-cursor-exec cursor query node options)
+      (loop for match = (query-cursor-next-match cursor :predicates predicates)
+            while match
+            do (funcall function match))
+      (query-run-status cursor))))
 
 (defun query-matches (query node &rest options
                       &key start-byte end-byte start-point end-point
-                        match-limit max-start-depth (predicates t))
+                        containing-start-byte containing-end-byte
+                        containing-start-point containing-end-point
+                        match-limit max-start-depth (predicates t) progress)
   "Run QUERY on NODE and return the list of QUERY-MATCHes, ordered by where
 each match starts.
 
 START-BYTE/END-BYTE or START-POINT/END-POINT restrict the search to a part of
-the document.  MATCH-LIMIT bounds the number of in-progress matches, and
-MAX-START-DEPTH how far below NODE a match may begin.  Text predicates such as
-#eq? and #match? are applied unless PREDICATES is false."
-  (declare (ignore start-byte end-byte start-point end-point match-limit
-                   max-start-depth predicates))
+the document: a match is reported if any of it lies in that range.  The
+CONTAINING- versions of those four arguments report a match only if all of
+its nodes lie wholly inside the range.  MATCH-LIMIT bounds the number of
+in-progress matches, and MAX-START-DEPTH how far below NODE a match may
+begin.  Text predicates such as #eq? and #match? are applied unless
+PREDICATES is false.
+
+PROGRESS, if given, is a function that is called every so often with the byte
+offset the search has reached.  If it returns true the query is cancelled.
+
+Two more values say whether the list is complete: the second is true if the
+query was cancelled, and the third is true if matches were dropped because
+MATCH-LIMIT was reached."
+  (declare (ignore start-byte end-byte start-point end-point
+                   containing-start-byte containing-end-byte
+                   containing-start-point containing-end-point
+                   match-limit max-start-depth predicates progress))
   (let ((matches '()))
-    (apply #'map-query-matches (lambda (match) (push match matches))
-           query node options)
-    (nreverse matches)))
+    (multiple-value-bind (cancelled exceeded)
+        (apply #'map-query-matches (lambda (match) (push match matches))
+               query node options)
+      (values (nreverse matches) cancelled exceeded))))
 
 (defmacro do-query-matches ((match query node &rest options) &body body)
   "Run BODY with MATCH bound to each match of QUERY within NODE.  OPTIONS are
-the keyword arguments of QUERY-MATCHES."
+the keyword arguments of QUERY-MATCHES.  Returns true if the query was
+cancelled by its :PROGRESS function, and as a second value true if it ran
+into its match limit."
   `(block nil
      (map-query-matches (lambda (,match)
                           (declare (ignorable ,match))
@@ -336,27 +605,24 @@ the keyword arguments of QUERY-MATCHES."
 
 (defun query-captures (query node &rest options
                        &key start-byte end-byte start-point end-point
-                         match-limit max-start-depth (predicates t))
+                         containing-start-byte containing-end-byte
+                         containing-start-point containing-end-point
+                         match-limit max-start-depth (predicates t) progress)
   "Run QUERY on NODE and return the list of CAPTUREs in document order,
 regardless of which pattern made them.  This is the order wanted for uses
-like syntax highlighting.  The keyword arguments are those of QUERY-MATCHES."
-  (declare (ignore start-byte end-byte start-point end-point match-limit
-                   max-start-depth))
-  (let ((owner (ffi:node-owner node))
-        (captures '())
-        (options (copy-list options)))
+like syntax highlighting.  The keyword arguments and the second and third
+values are those of QUERY-MATCHES."
+  (declare (ignore start-byte end-byte start-point end-point
+                   containing-start-byte containing-end-byte
+                   containing-start-point containing-end-point
+                   match-limit max-start-depth progress))
+  (let ((options (copy-list options)))
     (remf options :predicates)
-    (apply #'call-with-query-cursor
-           (lambda (cursor)
-             (cffi:with-foreign-objects ((c-match '(:struct ffi:ts-query-match))
-                                         (capture-index :uint32))
-               (loop while (ffi:ts-query-cursor-next-capture cursor c-match
-                                                             capture-index)
-                     do (let ((match (read-match c-match query owner)))
-                          (when (or (not predicates)
-                                    (match-satisfies-predicates-p query match))
-                            (push (nth (cffi:mem-ref capture-index :uint32)
-                                       (match-captures match))
-                                  captures))))))
-           query node options)
-    (nreverse captures)))
+    (with-freeing ((cursor (make-query-cursor)))
+      (apply #'query-cursor-exec cursor query node options)
+      (let ((captures (loop for capture = (query-cursor-next-capture
+                                           cursor :predicates predicates)
+                            while capture
+                            collect capture)))
+        (multiple-value-bind (cancelled exceeded) (query-run-status cursor)
+          (values captures cancelled exceeded))))))
