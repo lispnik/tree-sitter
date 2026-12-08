@@ -83,40 +83,6 @@ node captured as @indent.align."
                            (pushnew :same-line (gethash key roles))))))))))))
     (values roles alignments)))
 
-(defun source-lines (tree)
-  "A vector with, for each line of the text of TREE, the byte offsets of its
-first character that is not a space or tab and of its end, as a cons.  For a
-blank line the two are the same.  A second vector has the start of each line."
-  (let* ((source (or (tree-source tree) (error 'missing-source :tree tree)))
-         (encoding (tree-encoding tree))
-         (width (if (member encoding '(:utf-16le :utf-16be)) 2 1))
-         (low (if (eq encoding :utf-16be) 1 0))
-         (high (if (eq encoding :utf-16be) 0 1))
-         (lines (make-array 16 :adjustable t :fill-pointer 0))
-         (starts (make-array 16 :adjustable t :fill-pointer 0))
-         (length (length source)))
-    (flet ((unit (i)
-             (if (= width 1)
-                 (aref source i)
-                 (if (< (1+ i) length)
-                     (+ (aref source (+ i low)) (ash (aref source (+ i high)) 8))
-                     0))))
-      (loop with start = 0
-            do (let* ((end (loop for i from start below length by width
-                                 when (= 10 (unit i)) return i
-                                 finally (return length)))
-                      (text-end (if (and (> end start) (= 13 (unit (- end width))))
-                                    (- end width)
-                                    end))
-                      (first (loop for i from start below text-end by width
-                                   unless (member (unit i) '(32 9)) return i
-                                   finally (return text-end))))
-                 (vector-push-extend (cons first text-end) lines)
-                 (vector-push-extend start starts)
-                 (when (>= end length) (return))
-                 (setf start (+ end width)))))
-    (values lines starts)))
-
 (defun node-at-byte (root byte width)
   (node-descendant-for-byte-range root byte (min (+ byte width) (node-end-byte root))))
 
@@ -141,10 +107,11 @@ of the same follows it on its line."
                                               (ash (aref source (1+ i)) 8))))
                         always (or (member unit '(32 9)) (member unit codes)))))))))
 
-(defun indent-level (roles alignments root lines starts row step)
+(defun indent-level (roles alignments root lines starts row step base)
   "The indentation of line ROW: NIL to leave the line as it is, a number of
 columns if STEP, the width of one level, is given, and otherwise a number of
-levels or a list (:COLUMN N) for a line that lines up with column N."
+levels or a list (:COLUMN N) for a line that lines up with column N.  BASE
+is what the indentation starts from."
   (let* ((tree (node-tree root))
          (width (if (member (tree-encoding tree) '(:utf-16le :utf-16be)) 2 1))
          (one (or step 1))
@@ -159,14 +126,14 @@ levels or a list (:COLUMN N) for a line that lines up with column N."
                                      unless (= (car (aref lines r)) (cdr (aref lines r)))
                                        return r)))
                  (if (null previous)
-                     (return-from indent-level 0)
+                     (return-from indent-level base)
                      (let ((last (node-at-byte root
                                                (- (cdr (aref lines previous)) width)
                                                width)))
                        (if (and last (member :end (gethash (node-key last) roles)))
                            (node-at-byte root (car line) width)
                            last))))))
-         (level 0)
+         (level base)
          (processed '()))
     ;; A line that begins with a node pinned to the first column.
     (unless blank
@@ -270,7 +237,49 @@ levels or a list (:COLUMN N) for a line that lines up with column N."
                (setf node (node-parent node))))
     (max 0 level)))
 
-(defun tree-indents (query tree &key (start-row 0) end-row width)
+(defstruct (indenter (:constructor make-indenter (root roles alignments base)))
+  "What is needed to indent the lines of one syntax tree."
+  root roles alignments base)
+
+(defun tree-indenter (query tree lines starts step &optional around)
+  "The INDENTER for TREE by the indents QUERY.  AROUND is the indenter of the
+document that TREE is injected into, if it is."
+  (let ((root (tree-root-node tree)))
+    (multiple-value-bind (roles alignments) (indent-roles query root)
+      (make-indenter
+       root roles alignments
+       ;; A tree that does not start where the document does is text in
+       ;; another language: it is indented from the line it starts on.
+       (if (plusp (node-start-byte root))
+           (let ((row (min (point-row (node-start-point root))
+                           (1- (length lines))))
+                 (width (if (member (tree-encoding tree) '(:utf-16le :utf-16be))
+                            2
+                            1)))
+             (cond (step
+                    ;; Where that line is.
+                    (floor (- (car (aref lines row)) (aref starts row)) width))
+                   (around
+                    ;; In levels, where the document says that line goes.
+                    (let ((level (indent-level (indenter-roles around)
+                                               (indenter-alignments around)
+                                               (indenter-root around)
+                                               lines starts row nil
+                                               (indenter-base around))))
+                      (if (integerp level) level 0)))
+                   (t 0)))
+           0)))))
+
+(defun indenter-covers-p (indenter row)
+  "True if line ROW starts within the tree of INDENTER."
+  (let* ((root (indenter-root indenter))
+         (start (node-start-point root))
+         (end (node-end-point root)))
+    (and (or (< (point-row start) row)
+             (and (= (point-row start) row) (zerop (point-column start))))
+         (<= row (point-row end)))))
+
+(defun tree-indents (query tree &key (start-row 0) end-row width injected queries)
   "The indentation that the indents QUERY gives each line of TREE, as a list
 with one entry per line from START-ROW up to but not including END-ROW, which
 defaults to the number of lines.  The tree must have its source text attached.
@@ -285,18 +294,47 @@ its opening delimiter, a list (:COLUMN N).  The
 indent.avoid_last_matching_next property needs WIDTH and is passed over
 without it.
 
+INJECTED is a list of conses of an injection and its syntax tree, as
+INJECTED-TREES returns, and QUERIES a function from a LANGUAGE to its indents
+query, or NIL.  With both, a line that starts inside text in another
+language is indented by the query of that language, in the smallest such
+tree that has one.  The lines of an injected tree are indented from the line
+it starts on: with WIDTH from the column that line is at, and without it from
+the level QUERY gives that line.  With WIDTH that goes for TREE itself too if
+it is an injected tree; ask only for the rows it covers.
+
 Columns count bytes of UTF-8, or code units of UTF-16, from the start of the
 line, with a tab as one."
-  (let* ((tree (if (typep tree 'tree) tree (node-tree tree)))
-         (root (tree-root-node tree)))
-    (multiple-value-bind (roles alignments) (indent-roles query root)
-      (multiple-value-bind (lines starts) (source-lines tree)
-        (loop for row from start-row below (min (or end-row (length lines))
-                                                (length lines))
-              collect (indent-level roles alignments root lines starts row width))))))
+  (let ((tree (if (typep tree 'tree) tree (node-tree tree))))
+    (multiple-value-bind (lines starts) (source-lines tree)
+      (let* ((main (tree-indenter query tree lines starts width))
+             (others (and queries
+                          (loop for (nil . injected-tree) in injected
+                                for inner = (funcall queries
+                                                     (tree-language injected-tree))
+                                when inner
+                                  collect (tree-indenter inner injected-tree
+                                                         lines starts width main)))))
+        (flet ((size (indenter)
+                 (let ((root (indenter-root indenter)))
+                   (- (node-end-byte root) (node-start-byte root)))))
+          (loop for row from start-row below (min (or end-row (length lines))
+                                                  (length lines))
+                collect (let ((indenter main))
+                          (dolist (other others)
+                            (when (and (indenter-covers-p other row)
+                                       (or (eq indenter main)
+                                           (<= (size other) (size indenter))))
+                              (setf indenter other)))
+                          (indent-level (indenter-roles indenter)
+                                        (indenter-alignments indenter)
+                                        (indenter-root indenter)
+                                        lines starts row width
+                                        (indenter-base indenter)))))))))
 
-(defun line-indent (query tree row &key width)
+(defun line-indent (query tree row &key width injected queries)
   "The indentation that the indents QUERY gives line ROW of TREE, or NIL if
 the line is to be left as it is.  See TREE-INDENTS, which is the one to use
-for many lines, for WIDTH and for what the result can be."
-  (first (tree-indents query tree :start-row row :end-row (1+ row) :width width)))
+for many lines, for the other arguments and for what the result can be."
+  (first (tree-indents query tree :start-row row :end-row (1+ row) :width width
+                                  :injected injected :queries queries)))

@@ -18,6 +18,7 @@
                (:file "parser")
                (:file "cursor")
                (:file "query")
+               (:file "directives")
                (:file "locals")
                (:file "highlight")
                (:file "tags")
@@ -29,7 +30,8 @@
 
 (defsystem "tree-sitter/tests"
   :description "FiveAM test suite for the tree-sitter bindings."
-  :depends-on ("tree-sitter" "fiveam" "bordeaux-threads" "trivial-garbage" "babel")
+  :depends-on ("tree-sitter" "tree-sitter/cli" "fiveam" "bordeaux-threads"
+               "trivial-garbage" "babel")
   :pathname "tests/"
   :serial t
   :components ((:file "package")
@@ -40,7 +42,7 @@
 
 (defsystem "tree-sitter/cli"
   :description "Command line driver for the tree-sitter bindings."
-  :depends-on ("tree-sitter")
+  :depends-on ("tree-sitter" "babel")
   :pathname "cli/"
   :components ((:file "main"))
   :build-operation "program-op"

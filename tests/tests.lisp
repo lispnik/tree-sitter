@@ -3697,3 +3697,753 @@ list of their results; an error in a thread is returned as its result."
                  (mapcar (lambda (entry) (ts:injection-language (car entry)))
                          (ts:injected-trees query tree
                                             :queries (constantly parent-query))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Directives: #offset!, #trim!, #gsub!, #downcase!
+
+(test lua-gsub
+  (is (string= "ruby" (ts::lua-gsub "lang-ruby" "^lang%-(%w+)$" "%1")))
+  (is (string= "a/b/c" (ts::lua-gsub "a.b.c" "%." "/")))
+  (is (string= "heo" (ts::lua-gsub "hello" "l+" "")))
+  ;; %0 is the whole match, %1 a capture and %% a percent sign.
+  (is (string= "a[bb%]c" (ts::lua-gsub "abc" "(b)" "[%1%0%%]")))
+  ;; A backslash is itself.
+  (is (string= "a\\b" (ts::lua-gsub "a b" " " "\\")))
+  ;; No match, and a pattern that cannot be read.
+  (is (string= "abc" (ts::lua-gsub "abc" "x" "y")))
+  (is (string= "abc" (ts::lua-gsub "abc" "%b()" "x"))))
+
+(defun trimmed (query source &rest options)
+  "The text objects of QUERY in SOURCE as lists of their text and the rows
+and columns they start and end at."
+  (let ((tree (apply #'ts:parse-string *python* source options)))
+    (mapcar (lambda (object)
+              (list (ts:text-object-text object tree)
+                    (ts:point-row (ts:text-object-start-point object))
+                    (ts:point-column (ts:text-object-start-point object))
+                    (ts:point-row (ts:text-object-end-point object))
+                    (ts:point-column (ts:text-object-end-point object))))
+            (ts:tree-text-objects (ts:make-query *python* query) tree))))
+
+(python-test trim-directive
+  (let ((source (format nil "x = '''~%~%  ab  ~%cd~%~%  ~%'''~%")))
+    ;; As it is.
+    (is (equal (list (list (format nil "~%~%  ab  ~%cd~%~%  ~%") 0 7 6 0))
+               (trimmed "(string_content) @s" source)))
+    ;; On its own, the blank lines at the end go.
+    (is (equal (list (list (format nil "~%~%  ab  ~%cd") 0 7 3 2))
+               (trimmed "((string_content) @s (#trim! @s))" source)))
+    ;; Everything.
+    (is (equal (list (list (format nil "ab  ~%cd") 2 2 3 2))
+               (trimmed "((string_content) @s (#trim! @s 1 1 1 1))" source)))
+    ;; One thing at a time.
+    (is (equal (list (list (format nil "  ab  ~%cd~%~%  ~%") 2 0 6 0))
+               (trimmed "((string_content) @s (#trim! @s 1 0 0 0))" source)))
+    (is (equal (list (list (format nil "~%~%  ab  ~%cd") 0 7 3 2))
+               (trimmed "((string_content) @s (#trim! @s 0 0 1 0))" source)))
+    (is (equal (list (list (format nil "~%~%  ab  ~%cd~%~%  ~%") 0 7 6 0))
+               (trimmed "((string_content) @s (#trim! @s 0 0 0 0))" source)))
+    ;; Bytes and columns of UTF-16.
+    (is (equal (list (list (format nil "ab  ~%cd") 2 4 3 4))
+               (trimmed "((string_content) @s (#trim! @s 1 1 1 1))" source
+                        :encoding :utf-16le)))
+    (is (equal (list (list (format nil "ab  ~%cd") 2 4 3 4))
+               (trimmed "((string_content) @s (#trim! @s 1 1 1 1))" source
+                        :encoding :utf-16be)))
+    ;; Another capture's directive is not this one's.
+    (is (equal (list (list (format nil "~%~%  ab  ~%cd~%~%  ~%") 0 7 6 0))
+               (trimmed "((string (string_content) @s) @_t (#trim! @_t 1 1 1 1))" source))))
+  ;; Spaces at either end of a line.
+  (is (equal '(("ab  " 0 7 0 11))
+             (trimmed "((string_content) @s (#trim! @s 0 1 0 0))" "x = '  ab  '")))
+  (is (equal '(("  ab" 0 5 0 9))
+             (trimmed "((string_content) @s (#trim! @s 0 0 0 1))" "x = '  ab  '")))
+  (is (equal '(("ab" 0 7 0 9))
+             (trimmed "((string_content) @s (#trim! @s 1 1 1 1))" "x = '  ab  '")))
+  ;; Nothing to trim.
+  (is (equal '(("ab" 0 5 0 7))
+             (trimmed "((string_content) @s (#trim! @s 1 1 1 1))" "x = 'ab'")))
+  ;; Text that is blank altogether is left as it is.
+  (is (equal (list (list (format nil "~%  ~%") 0 7 2 0))
+             (trimmed "((string_content) @s (#trim! @s 1 1 1 1))"
+                      (format nil "x = '''~%  ~%'''"))))
+  ;; Carriage returns are blank too.
+  (is (equal (list (list "ab" 0 5 0 7))
+             (trimmed "((string_content) @s (#trim! @s 1 1 1 1))"
+                      (format nil "x = 'ab~C'" #\Return))))
+  ;; With #offset!, in the order written.
+  (is (equal '(("ab" 0 7 0 9))
+             (trimmed "((string_content) @s (#offset! @s 0 1 0 -1) (#trim! @s 1 1 1 1))"
+                      "x = '[ ab ]'")))
+  ;; An offset that leaves nothing is passed over.
+  (is (equal '(("ab" 0 5 0 7))
+             (trimmed "((string_content) @s (#offset! @s 0 5 0 -5))" "x = 'ab'")))
+  ;; Without the text there is nothing to go by.
+  (let ((query (ts:make-query *python* "((string_content) @s (#trim! @s 1 1 1 1))"))
+        (tree (ts:parse-input *python* (chunk-reader "x = '  ab  '" 100))))
+    (let ((object (first (ts:tree-text-objects query tree))))
+      (is (= 5 (ts:text-object-start-byte object)))
+      (is (= 11 (ts:text-object-end-byte object)))))
+  ;; A trimmed object is no longer the node.
+  (let ((query (ts:make-query *python* "((string_content) @s (#trim! @s 1 1 1 1))")))
+    (is (null (ts:text-object-node
+               (first (ts:tree-text-objects query (ts:parse-string *python* "x = ' ab'"))))))
+    (is (not (null (ts:text-object-node
+                    (first (ts:tree-text-objects query
+                                                 (ts:parse-string *python* "x = 'ab'")))))))))
+
+(python-test fold-directives
+  (let ((tree (ts:parse-string *python* (format nil "s = '''~%ab~%cd~%~%~%'''~%"))))
+    (flet ((rows (query)
+             (fold-list (ts:tree-folds (ts:make-query *python* query) tree))))
+      (is (equal '((0 4)) (mapcar #'rest
+                                  (rows "(string_content) @fold"))))
+      ;; The blank lines at the end are not part of the fold.
+      (is (equal '((0 2)) (mapcar #'rest
+                                  (rows "((string_content) @fold (#trim! @fold))"))))
+      (is (equal '((1 2)) (mapcar #'rest
+                                  (rows "((string_content) @fold (#trim! @fold 1 1 1 1))"))))
+      ;; Moved ends.
+      (is (equal '((1 3)) (mapcar #'rest
+                                  (rows "((string_content) @fold
+                                          (#offset! @fold 1 0 -1 0))"))))
+      ;; Trimmed down to one line there is nothing to fold.
+      (is (null (ts:tree-folds
+                 (ts:make-query *python* "((string_content) @fold (#trim! @fold))")
+                 (ts:parse-string *python* (format nil "s = '''ab~%~%~%'''~%"))))))))
+
+(python-test injection-directives
+  (flet ((found (query source)
+           (let ((tree (ts:parse-string *python* source)))
+             (mapcar (lambda (injection)
+                       (list (ts:injection-language injection)
+                             (ts:injection-text injection tree)
+                             (ts:injection-start-byte injection)
+                             (let ((range (first (ts:injection-ranges injection))))
+                               (list (ts:point-row (ts:range-start-point range))
+                                     (ts:point-column (ts:range-start-point range))
+                                     (ts:point-row (ts:range-end-point range))
+                                     (ts:point-column (ts:range-end-point range))))))
+                     (ts:tree-injections (ts:make-query *python* query) tree)))))
+    ;; The content without its brackets.
+    (is (equal '(("ruby" "puts 1" 6 (0 6 0 12)))
+               (found "((string_content) @injection.content
+                        (#offset! @injection.content 0 1 0 -1)
+                        (#set! injection.language \"ruby\"))"
+                      "x = '[puts 1]'")))
+    ;; The content without the blank text around it.
+    (is (equal '(("ruby" "puts 1" 11 (2 2 2 8)))
+               (found "((string_content) @injection.content
+                        (#trim! @injection.content 1 1 1 1)
+                        (#set! injection.language \"ruby\"))"
+                      (format nil "x = '''~%~%  puts 1~%~%'''"))))
+    ;; The name of the language worked out of the text that has it.
+    (let ((pattern "(call arguments: (argument_list
+                      . (string (string_content) @injection.language)
+                      (string (string_content) @injection.content))
+                     ~A)"))
+      (is (equal "LANG-Ruby"
+                 (first (first (found (format nil pattern "")
+                                      "run('LANG-Ruby', 'puts 1')")))))
+      (is (equal "Ruby"
+                 (first (first (found (format nil pattern
+                                              "(#gsub! @injection.language \"^LANG%-(%w+)$\" \"%1\")")
+                                      "run('LANG-Ruby', 'puts 1')")))))
+      (is (equal "ruby"
+                 (first (first (found (format nil pattern
+                                              "(#gsub! @injection.language \"^LANG%-(%w+)$\" \"%1\")
+                                               (#downcase! @injection.language)")
+                                      "run('LANG-Ruby', 'puts 1')")))))
+      ;; A directive for another capture does nothing here.
+      (is (equal "LANG-Ruby"
+                 (first (first (found (format nil pattern
+                                              "(#downcase! @injection.content)")
+                                      "run('LANG-Ruby', 'puts 1')"))))))
+    ;; With children left out, what is left is clipped.
+    (is (null (found "((string) @injection.content
+                       (#offset! @injection.content 0 1 0 -1)
+                       (#set! injection.language \"ruby\"))"
+                     "x = 'puts 1'")))
+    (is (equal '(("ruby" "puts 1" 5 (0 5 0 11)))
+               (found "((string) @injection.content
+                        (#offset! @injection.content 0 1 0 -1)
+                        (#set! injection.language \"ruby\")
+                        (#set! injection.include-children))"
+                      "x = 'puts 1'")))))
+
+(python-test injection-directives-parse
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      (let* ((source (format nil "x = '''~%~%  [puts 12]~%~%'''"))
+             (tree (ts:parse-string *python* source))
+             (query (ts:make-query *python*
+                                   "((string_content) @injection.content
+                                     (#trim! @injection.content 1 1 1 1)
+                                     (#offset! @injection.content 0 1 0 -1)
+                                     (#set! injection.language \"ruby\"))"))
+             (injected (cdr (first (ts:injected-trees query tree))))
+             (integer (find-node (ts:tree-root-node injected) "integer")))
+        ;; The tree is right about where its nodes are.
+        (is (not (ts:node-has-error-p (ts:tree-root-node injected))))
+        (is (string= "12" (ts:node-text integer)))
+        (is (= (search "12" source) (ts:node-start-byte integer)))
+        (is (point= (ts:node-start-point integer) 2 8))
+        ;; And the highlighter sees the same text.
+        (let* ((highlighter (ts:make-highlighter
+                             *python* :highlights "(string) @string"
+                                      :injections query))
+               (spans (ts:highlight-string highlighter source
+                                           :injections (ruby-finder))))
+          (is (equal '(("puts" "function") ("12" "number"))
+                     (remove "string" (span-list spans source)
+                             :key #'second :test #'string=)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Indentation of text in another language
+
+(python-test indent-injected
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      (let* ((source (format nil "def f():~%    run('''~%    if a~%    b~%    end~%    ''')~%    x = 1~%"))
+             (tree (ts:parse-string *python* source))
+             (python-indents (ts:make-query *python* "(function_definition) @indent.begin"))
+             (ruby-indents (ts:make-query *ruby* "(if) @indent.begin \"end\" @indent.branch"))
+             (injections (ts:make-query *python*
+                                        "((call function: (identifier) @_f
+                                                arguments: (argument_list
+                                                  (string (string_content) @injection.content)))
+                                          (#eq? @_f \"run\")
+                                          (#set! injection.language \"ruby\"))"))
+             (injected (ts:injected-trees injections tree))
+             (queries (lambda (language) (and (eq language *ruby*) ruby-indents))))
+        ;; On its own the document knows nothing of the Ruby.
+        (is (equal '(0 4 4 4 4 4 4 4) (ts:tree-indents python-indents tree :width 4)))
+        ;; With it, the Ruby is indented as Ruby from where it starts.
+        (is (equal '(0 4 4 8 4 4 4 4)
+                   (ts:tree-indents python-indents tree :width 4
+                                                        :injected injected
+                                                        :queries queries)))
+        (is (equal '(0 2 2 6 4 4 2 2)
+                   (ts:tree-indents python-indents tree :width 2
+                                                        :injected injected
+                                                        :queries queries)))
+        ;; In levels, from the level of the line it starts on.
+        (is (equal '(0 1 1 2 1 1 1 1)
+                   (ts:tree-indents python-indents tree :injected injected
+                                                        :queries queries)))
+        ;; One line, and a part.
+        (is (eql 8 (ts:line-indent python-indents tree 3 :width 4 :injected injected
+                                                         :queries queries)))
+        (is (equal '(8 4)
+                   (ts:tree-indents python-indents tree :width 4 :start-row 3 :end-row 5
+                                                        :injected injected
+                                                        :queries queries)))
+        ;; A language without a query is left to the document, and so is
+        ;; everything when no queries are given.
+        (is (equal '(0 4 4 4 4 4 4 4)
+                   (ts:tree-indents python-indents tree :width 4 :injected injected
+                                                        :queries (constantly nil))))
+        (is (equal '(0 4 4 4 4 4 4 4)
+                   (ts:tree-indents python-indents tree :width 4 :injected injected)))
+        (is (equal '(0 4 4 4 4 4 4 4)
+                   (ts:tree-indents python-indents tree :width 4 :queries queries)))
+        ;; The injected tree on its own, for the rows it covers.
+        (is (equal '(8 4)
+                   (ts:tree-indents ruby-indents (cdr (first injected))
+                                    :width 4 :start-row 3 :end-row 5))))))
+
+;;; ---------------------------------------------------------------------------
+;;; The command line driver
+
+(defun read-json (string)
+  "STRING read as JSON: an object as a list (:OBJECT (key . value)...), an
+array as a vector, and true, false and null as keywords.  An error if it is
+not JSON, or if anything follows the value."
+  (let ((i 0) (n (length string)))
+    (labels ((peek () (and (< i n) (char string i)))
+             (blanks () (loop while (member (peek) '(#\Space #\Newline #\Tab #\Return))
+                            do (incf i)))
+             (expect (char)
+               (unless (eql char (peek))
+                 (error "JSON: expected ~S at ~D in ~S" char i string))
+               (incf i))
+             (word (word value)
+               (unless (and (<= (+ i (length word)) n)
+                            (string= word string :start2 i :end2 (+ i (length word))))
+                 (error "JSON: bad word at ~D" i))
+               (incf i (length word))
+               value)
+             (text ()
+               (expect #\")
+               (with-output-to-string (out)
+                 (loop for char = (or (peek) (error "JSON: unfinished string"))
+                       do (incf i)
+                          (cond ((char= char #\") (return))
+                                ((char= char #\\)
+                                 (let ((escape (char string i)))
+                                   (incf i)
+                                   (ecase escape
+                                     (#\n (write-char #\Newline out))
+                                     (#\t (write-char #\Tab out))
+                                     (#\r (write-char #\Return out))
+                                     ((#\" #\\ #\/) (write-char escape out))
+                                     (#\u
+                                      (let ((code (parse-integer string :start i
+                                                                        :end (+ i 4)
+                                                                        :radix 16)))
+                                        (incf i 4)
+                                        (when (<= #xD800 code #xDBFF)
+                                          ;; The other half of a pair.
+                                          (expect #\\) (expect #\u)
+                                          (let ((low (parse-integer string :start i
+                                                                           :end (+ i 4)
+                                                                           :radix 16)))
+                                            (incf i 4)
+                                            (setf code (+ #x10000
+                                                          (ash (- code #xD800) 10)
+                                                          (- low #xDC00)))))
+                                        (write-char (code-char code) out))))))
+                                ((< (char-code char) 32)
+                                 (error "JSON: control character in a string"))
+                                (t (write-char char out))))))
+             (value ()
+               (blanks)
+               (let ((char (peek)))
+                 (cond ((eql char #\{)
+                        (incf i) (blanks)
+                        (if (eql (peek) #\})
+                            (progn (incf i) (list :object))
+                            (cons :object
+                                  (loop collect (let ((key (progn (blanks) (text))))
+                                                  (blanks) (expect #\:)
+                                                  (cons key (value)))
+                                        do (blanks)
+                                        while (eql (peek) #\,)
+                                        do (incf i)
+                                        finally (expect #\})))))
+                       ((eql char #\[)
+                        (incf i) (blanks)
+                        (if (eql (peek) #\])
+                            (progn (incf i) (vector))
+                            (coerce (loop collect (value)
+                                          do (blanks)
+                                          while (eql (peek) #\,)
+                                          do (incf i)
+                                          finally (expect #\]))
+                                    'vector)))
+                       ((eql char #\") (text))
+                       ((eql char #\t) (word "true" :true))
+                       ((eql char #\f) (word "false" :false))
+                       ((eql char #\n) (word "null" :null))
+                       ((and char (or (digit-char-p char) (char= char #\-)))
+                        (let ((end (or (position-if-not
+                                        (lambda (c) (or (digit-char-p c)
+                                                        (find c "-+.eE")))
+                                        string :start i)
+                                       n)))
+                          (prog1 (let ((*read-default-float-format* 'double-float))
+                                   (read-from-string string t nil :start i :end end))
+                            (setf i end))))
+                       (t (error "JSON: unexpected ~S at ~D" char i))))))
+      (prog1 (value)
+        (blanks)
+        (when (< i n) (error "JSON: something follows the value at ~D" i))))))
+
+(defun json-get (value &rest path)
+  "What is in the JSON VALUE at PATH, a list of keys and indexes."
+  (dolist (step path value)
+    (setf value (if (stringp step)
+                    (cdr (assoc step (rest value) :test #'string=))
+                    (aref value step)))))
+
+(defun cli (&rest arguments)
+  "Run the driver.  Returns its status, what it wrote and what it wrote to
+standard error."
+  (let* ((status nil)
+         (errors (make-string-output-stream))
+         (output (with-output-to-string (*standard-output*)
+                   (let ((*error-output* errors))
+                     (setf status (tree-sitter/cli:run arguments))))))
+    (values status output (get-output-stream-string errors))))
+
+(defun cli-json (&rest arguments)
+  "Run the driver with --json.  Returns what each line of its output is as
+JSON, and its status."
+  (multiple-value-bind (status output) (apply #'cli (append arguments '("--json")))
+    (values (mapcar #'read-json
+                    (remove "" (uiop:split-string output :separator '(#\Newline))
+                            :test #'string=))
+            status)))
+
+(defmacro with-source-files (bindings &body body)
+  "Run BODY with each variable bound to the name of a temporary file of the
+given type and text."
+  (if (null bindings)
+      `(progn ,@body)
+      (destructuring-bind (variable type text) (first bindings)
+        (let ((pathname (gensym "PATHNAME")))
+          `(uiop:with-temporary-file (:pathname ,pathname :type ,type)
+             (with-open-file (out ,pathname :direction :output :if-exists :supersede
+                                            :external-format :utf-8)
+               (write-string ,text out))
+             (let ((,variable (uiop:native-namestring ,pathname)))
+               (with-source-files ,(rest bindings) ,@body)))))))
+
+(defparameter *cli-source*
+  (format nil "def greet(name):~%    # hi~%    return re.match('a+', name)~%"))
+
+(test cli-json-writer
+  (flet ((written (value)
+           (with-output-to-string (out) (tree-sitter/cli::write-json value out))))
+    (is (string= "[]" (written '())))
+    (is (string= "[1,2,3]" (written '(1 2 3))))
+    (is (string= "[1,[2]]" (written (vector 1 (list 2)))))
+    (is (string= "{}" (written (tree-sitter/cli::object))))
+    (is (string= "{\"a\":1,\"b\":[true,false,null]}"
+                 (written (tree-sitter/cli::object "a" 1 "b" '(:true :false :null)))))
+    ;; A member that is to be left out.
+    (is (string= "{\"a\":1}" (written (tree-sitter/cli::object "a" 1 "b" :omit))))
+    ;; Strings.
+    (is (string= "\"a\\\"b\\\\c\"" (written "a\"b\\c")))
+    (is (string= "\"a\\nb\\tc\\r\"" (written (format nil "a~%b~Cc~C" #\Tab #\Return))))
+    (is (string= "\"\\u0001\"" (written (string (code-char 1)))))
+    (is (string= "\"caf\\u00e9\"" (written "café")))
+    (is (string= "\"\\ud834\\udd1e\"" (written (string (code-char #x1D11E)))))
+    (signals error (written :other))
+    ;; What is written can be read back.
+    (dolist (text (list "plain" "a\"b\\c" (format nil "l1~%l2") "café → 𝄞" ""))
+      (is (string= text (read-json (written text)))))))
+
+(test cli-usage
+  (multiple-value-bind (status output) (cli "help")
+    (is (= 0 status))
+    (is (search "Usage:" output))
+    (dolist (command '("parse" "query" "highlight" "tags" "locals" "folds" "indents"
+                       "objects" "injections" "languages"))
+      (is (search command output))))
+  (is (= 0 (cli "--help")))
+  (is (= 2 (cli)))
+  (multiple-value-bind (status output errors) (cli "frobnicate")
+    (is (= 2 status))
+    (is (string= "" output))
+    (is (search "Unknown command" errors)))
+  (multiple-value-bind (status output errors) (cli "parse" "--no-such-option" "x.py")
+    (declare (ignore output))
+    (is (= 2 status))
+    (is (search "Unknown option" errors)))
+  (multiple-value-bind (status output errors) (cli "parse")
+    (declare (ignore output))
+    (is (= 2 status))
+    (is (search "FILE" errors)))
+  (is (= 2 (cli "parse" "--language")))
+  (is (= 2 (cli "languages" "extra"))))
+
+(python-test cli-parse
+  (with-source-files ((good "py" *cli-source*)
+                      (bad "py" (format nil "x = (1 +~%")))
+    ;; The tree, three ways.
+    (multiple-value-bind (status output) (cli "parse" good)
+      (is (= 0 status))
+      (is (search "function_definition [0, 0] - [2, 31]" output))
+      (is (search "name: identifier [0, 4] - [0, 9]" output))
+      (is (not (search "\"greet\"" output))))
+    (is (search "name: identifier [0, 4] - [0, 9] \"greet\""
+                (nth-value 1 (cli "parse" "--text" good))))
+    (is (search "\"def\"" (nth-value 1 (cli "parse" "-a" good))))
+    (multiple-value-bind (status output) (cli "parse" "--sexp" good)
+      (is (= 0 status))
+      (is (eql 0 (search "(module (function_definition name: (identifier)" output))))
+    (multiple-value-bind (status output) (cli "parse" "--dot" good)
+      (is (= 0 status))
+      (is (eql 0 (search "digraph tree {" output))))
+    ;; Syntax errors are reported, and counted in the status.
+    (multiple-value-bind (status output errors) (cli "parse" "-s" bad)
+      (is (= 1 status))
+      (is (search "ERROR" output))
+      (is (search ":1:1: syntax error" errors)))
+    ;; The language can be said, and may be unknown.
+    (is (= 0 (cli "parse" "-l" "python" good)))
+    (is (= 0 (cli "parse" "--language=python" good)))
+    (multiple-value-bind (status output errors) (cli "parse" "-l" "no-such-language" good)
+      (declare (ignore output))
+      (is (= 2 status))
+      (is (search "no-such-language" errors)))))
+
+(python-test cli-parse-json
+  (with-source-files ((good "py" *cli-source*)
+                      (bad "py" (format nil "x = (1 +~%")))
+    (multiple-value-bind (documents status) (cli-json "parse" good)
+      (is (= 0 status))
+      (is (= 1 (length documents)))
+      (let ((document (first documents)))
+        (is (string= good (json-get document "file")))
+        (is (string= "python" (json-get document "language")))
+        (is (eq :false (json-get document "errors")))
+        (is (string= "module" (json-get document "tree" "type")))
+        (is (eq :true (json-get document "tree" "named")))
+        (is (equalp #(0 0) (json-get document "tree" "start")))
+        (is (= 0 (json-get document "tree" "start_byte")))
+        (is (= (length *cli-source*) (json-get document "tree" "end_byte")))
+        (let ((function (json-get document "tree" "children" 0)))
+          (is (string= "function_definition" (json-get function "type")))
+          (is (string= "name" (json-get function "children" 0 "field")))
+          (is (equalp #(0 4) (json-get function "children" 0 "start")))
+          (is (equalp #(0 9) (json-get function "children" 0 "end")))
+          ;; Only named nodes, and no text, unless asked for.
+          (is (null (json-get function "children" 0 "text")))
+          (is (every (lambda (child) (eq :true (json-get child "named")))
+                     (json-get function "children"))))))
+    (let* ((document (first (cli-json "parse" "--text" "--all" good)))
+           (function (json-get document "tree" "children" 0)))
+      (is (string= "def" (json-get function "children" 0 "type")))
+      (is (eq :false (json-get function "children" 0 "named")))
+      (is (string= "def" (json-get function "children" 0 "text")))
+      (is (string= "greet" (json-get function "children" 1 "text"))))
+    (multiple-value-bind (documents status) (cli-json "parse" bad)
+      (is (= 1 status))
+      (is (eq :true (json-get (first documents) "errors"))))))
+
+(python-test cli-several-files
+  (with-source-files ((one "py" "x = 1")
+                      (two "py" "y = 2")
+                      (bad "py" "z = ("))
+    ;; Each after its header.
+    (multiple-value-bind (status output) (cli "parse" "-s" one two)
+      (is (= 0 status))
+      (is (string= (format nil "==> ~A <==~%(module (expression_statement (assignment left: (identifier) right: (integer))))~%==> ~A <==~%(module (expression_statement (assignment left: (identifier) right: (integer))))~%"
+                           one two)
+                   output)))
+    ;; One file has no header.
+    (is (not (search "==>" (nth-value 1 (cli "parse" "-s" one)))))
+    ;; JSON is a line for each file, without headers.
+    (multiple-value-bind (documents status) (cli-json "parse" one two)
+      (is (= 0 status))
+      (is (equal (list one two)
+                 (mapcar (lambda (document) (json-get document "file")) documents))))
+    ;; DOT is graphs and nothing else.
+    (let ((output (nth-value 1 (cli "parse" "--dot" one two))))
+      (is (not (search "==>" output)))
+      (is (= 2 (count-if (lambda (line) (search "digraph" line))
+                         (uiop:split-string output :separator '(#\Newline))))))
+    ;; A file that cannot be read does not stop the others.
+    (multiple-value-bind (status output errors)
+        (cli "parse" "-s" one "/no/such/file.py" two)
+      (is (= 2 status))
+      (is (search "cannot read" errors))
+      (is (search one output))
+      (is (search two output))
+      (is (= 2 (count-if (lambda (line) (search "(module" line))
+                         (uiop:split-string output :separator '(#\Newline))))))
+    ;; The worst status counts.
+    (is (= 1 (cli "parse" "-s" one bad two)))
+    (is (= 2 (cli "parse" "-s" bad "/no/such/file.py")))
+    (is (= 2 (cli "parse" "-" "-")))))
+
+(python-test cli-encoding
+  (uiop:with-temporary-file (:pathname pathname :type "py")
+    (with-open-file (out pathname :direction :output :if-exists :supersede
+                                  :element-type '(unsigned-byte 8))
+      (write-sequence (babel:string-to-octets "x = 'né'" :encoding :utf-16le) out))
+    (let ((file (uiop:native-namestring pathname)))
+      ;; As UTF-8 it is nonsense; as what it is, it is not.
+      (is (= 1 (cli "parse" "-s" file)))
+      (multiple-value-bind (status output) (cli "parse" "-s" "-e" "utf-16le" file)
+        (is (= 0 status))
+        (is (search "(assignment left: (identifier) right: (string" output)))
+      (is (= 0 (cli "parse" "--encoding=UTF-16" file)))
+      ;; Text comes out right, and offsets are bytes of the file.
+      (let ((document (first (cli-json "query" "-q" "(string_content) @s"
+                                       "-e" "utf-16le" file))))
+        (is (string= "né" (json-get document "matches" 0 "captures" 0 "text")))
+        (is (= 10 (json-get document "matches" 0 "captures" 0 "start_byte"))))
+      (multiple-value-bind (status output errors) (cli "parse" "-e" "latin-1" file)
+        (declare (ignore output))
+        (is (= 2 status))
+        (is (search "Unknown encoding" errors))))))
+
+(python-test cli-query
+  (with-source-files ((file "py" *cli-source*)
+                      (query-file "scm" "(comment) @c"))
+    (multiple-value-bind (status output) (cli "query" "-q" "(identifier) @id" file)
+      (is (= 0 status))
+      (is (search "@id [0, 4] - [0, 9] identifier \"greet\"" output)))
+    (is (search "@c [1, 4] - [1, 8] comment \"# hi\""
+                (nth-value 1 (cli "query" "-f" query-file file))))
+    (let ((document (first (cli-json "query" "-q" "(identifier) @id" file))))
+      (is (= 5 (length (json-get document "matches"))))
+      (is (= 0 (json-get document "matches" 0 "pattern")))
+      (is (string= "id" (json-get document "matches" 0 "captures" 0 "name")))
+      (is (string= "identifier" (json-get document "matches" 0 "captures" 0 "type")))
+      (is (string= "greet" (json-get document "matches" 0 "captures" 0 "text")))
+      (is (equalp #(0 4) (json-get document "matches" 0 "captures" 0 "start"))))
+    ;; A query there must be, and only one.
+    (is (= 2 (cli "query" file)))
+    (is (= 2 (cli "query" "-q" "(comment) @c" "-f" query-file file)))
+    ;; A query that is wrong.
+    (multiple-value-bind (status output errors) (cli "query" "-q" "(no_such_node) @x" file)
+      (declare (ignore output))
+      (is (= 2 status))
+      (is (plusp (length errors))))))
+
+(python-test cli-highlight
+  (with-source-files ((file "py" "x = 1"))
+    (let ((query "(identifier) @variable (integer) @number"))
+      (multiple-value-bind (status output) (cli "highlight" "--html" "-q" query file)
+        (is (= 0 status))
+        (is (string= (format nil "<pre class=\"ts-highlight\"><span class=\"ts-variable\">x</span> = <span class=\"ts-number\">1</span></pre>~%")
+                     output)))
+      (let ((output (nth-value 1 (cli "highlight" "--html" "--standalone" "--theme" "dark"
+                                      "-q" query file))))
+        (is (eql 0 (search "<!DOCTYPE html>" output)))
+        (is (search "#0d1117" output)))
+      (is (search (format nil "~C[" (code-char 27))
+                  (nth-value 1 (cli "highlight" "-q" query file))))
+      (let ((document (first (cli-json "highlight" "-q" query file))))
+        (is (= 2 (length (json-get document "spans"))))
+        (is (string= "variable" (json-get document "spans" 0 "name")))
+        (is (= 0 (json-get document "spans" 0 "start_byte")))
+        (is (= 1 (json-get document "spans" 0 "end_byte")))
+        (is (string= "python" (json-get document "spans" 0 "language")))
+        (is (string= "number" (json-get document "spans" 1 "name"))))
+      (is (= 2 (cli "highlight" "--theme" "puce" "-q" query file))))))
+
+(python-test cli-tags-and-locals
+  (with-source-files ((file "py" (format nil "def f(a):~%    b = a~%    return b + c~%")))
+    (let ((tags "(function_definition name: (identifier) @name) @definition.function")
+          (locals "(function_definition) @local.scope
+                   (parameters (identifier) @local.definition)
+                   (assignment left: (identifier) @local.definition)
+                   (identifier) @local.reference"))
+      (multiple-value-bind (status output) (cli "tags" "-q" tags file)
+        (is (= 0 status))
+        (is (search "function  def  [0, 4] - [0, 5]  def f(a):" output)))
+      (let ((document (first (cli-json "tags" "-q" tags file))))
+        (is (= 1 (length (json-get document "tags"))))
+        (is (string= "f" (json-get document "tags" 0 "name")))
+        (is (string= "function" (json-get document "tags" 0 "kind")))
+        (is (eq :true (json-get document "tags" 0 "definition")))
+        (is (string= "def f(a):" (json-get document "tags" 0 "line"))))
+      (multiple-value-bind (status output) (cli "locals" "-q" locals file)
+        (is (= 0 status))
+        (is (search "def  a" output))
+        (is (search "2 uses" output))
+        (is (search "defined at [0, 6]" output))
+        (is (search "not local" output)))
+      (let ((document (first (cli-json "locals" "-q" locals file))))
+        (is (= 2 (length (json-get document "definitions"))))
+        (is (string= "a" (json-get document "definitions" 0 "name")))
+        (is (= 2 (json-get document "definitions" 0 "references")))
+        (is (eq :false (json-get document "definitions" 0 "hoisted")))
+        (is (plusp (json-get document "scopes")))
+        ;; The last name is not defined anywhere.
+        (let ((last (json-get document "references"
+                              (1- (length (json-get document "references"))))))
+          (is (string= "c" (json-get last "name")))
+          (is (eq :null (json-get last "definition"))))
+        (is (find-if (lambda (reference)
+                       (and (string= "b" (json-get reference "name"))
+                            (equalp #(1 4) (json-get reference "definition"))))
+                     (json-get document "references")))))))
+
+(python-test cli-folds-and-indents
+  (with-source-files ((file "py" (format nil "def f():~%    g(1,~%      2)~%    return 3~%")))
+    (let ((folds "(function_definition) @fold")
+          (indents "(function_definition) @indent.begin
+                    ((argument_list) @indent.align
+                      (#set! indent.open_delimiter \"(\")
+                      (#set! indent.close_delimiter \")\"))"))
+      (multiple-value-bind (status output) (cli "folds" "-q" folds file)
+        (is (= 0 status))
+        (is (string= (format nil "rows 0 to 3  function_definition~%") output)))
+      (let ((document (first (cli-json "folds" "-q" folds file))))
+        (is (= 0 (json-get document "folds" 0 "start_row")))
+        (is (= 3 (json-get document "folds" 0 "end_row")))
+        (is (string= "function_definition" (json-get document "folds" 0 "type"))))
+      ;; Columns with a width, levels without.
+      (multiple-value-bind (status output) (cli "indents" "-w" "4" "-q" indents file)
+        (is (= 0 status))
+        (is (equal '("0      def f():" "4          g(1," "6            2)"
+                     "4          return 3" "4      ")
+                   (butlast (uiop:split-string output :separator '(#\Newline))))))
+      (is (search "col 6" (nth-value 1 (cli "indents" "-q" indents file))))
+      (let ((document (first (cli-json "indents" "--width=2" "-q" indents file))))
+        (is (= 2 (json-get document "width")))
+        (is (equalp #(0 2 6 2 2) (json-get document "indents"))))
+      (let ((document (first (cli-json "indents" "-q" indents file))))
+        (is (eq :null (json-get document "width")))
+        (is (= 1 (json-get document "indents" 1)))
+        (is (= 6 (json-get document "indents" 2 "column"))))
+      (is (= 2 (cli "indents" "-w" "wide" "-q" indents file)))
+      (is (= 2 (cli "indents" "-w" "0" "-q" indents file))))))
+
+(python-test cli-objects-and-injections
+  (with-source-files ((file "py" *cli-source*))
+    (let ((objects "(function_definition body: (block) @function.inner) @function.outer
+                    (parameters (identifier) @parameter.inner)")
+          (injections "((call function: (attribute attribute: (identifier) @_m)
+                              arguments: (argument_list
+                                . (string (string_content) @injection.content)))
+                        (#eq? @_m \"match\")
+                        (#set! injection.language \"regex\"))"))
+      (multiple-value-bind (status output) (cli "objects" "-q" objects file)
+        (is (= 0 status))
+        (is (= 3 (count #\Newline output)))
+        (is (search "parameter.inner  [0, 10] - [0, 14]  name" output)))
+      (multiple-value-bind (status output)
+          (cli "objects" "-n" "function.inner" "-q" objects file)
+        (is (= 0 status))
+        (is (= 1 (count #\Newline output)))
+        (is (search "function.inner" output)))
+      (let ((document (first (cli-json "objects" "--name" "parameter.inner"
+                                       "-q" objects file))))
+        (is (= 1 (length (json-get document "objects"))))
+        (is (string= "parameter.inner" (json-get document "objects" 0 "name")))
+        (is (string= "name" (json-get document "objects" 0 "text")))
+        (is (= 10 (json-get document "objects" 0 "start_byte")))
+        (is (equalp #(0 14) (json-get document "objects" 0 "end"))))
+      (multiple-value-bind (status output) (cli "injections" "-q" injections file)
+        (is (= 0 status))
+        (is (string= (format nil "regex  [2, 21] - [2, 23]  a+~%") output)))
+      (let ((document (first (cli-json "injections" "-q" injections file))))
+        (is (= 1 (length (json-get document "injections"))))
+        (is (string= "regex" (json-get document "injections" 0 "language")))
+        (is (eq :false (json-get document "injections" 0 "combined")))
+        (is (string= "a+" (json-get document "injections" 0 "text")))
+        (is (equalp #(2 21) (json-get document "injections" 0 "ranges" 0 "start")))))))
+
+(python-test cli-query-files
+  ;; Without a query on the command line, the query file of the language.
+  (with-source-files ((file "py" (format nil "def f():~%    return 1~%")))
+    (uiop:with-temporary-file (:pathname marker)
+      (let* ((directory (uiop:ensure-directory-pathname
+                         (format nil "~A-queries" (uiop:native-namestring marker))))
+             (folds (merge-pathnames "python/folds.scm" directory)))
+        (ensure-directories-exist folds)
+        (unwind-protect
+             (progn
+               (with-open-file (out folds :direction :output :if-exists :supersede)
+                 (write-string "(function_definition) @fold" out))
+               (let ((ts:*query-directories* ts:*query-directories*))
+                 (multiple-value-bind (status output)
+                     (cli "folds" "-Q" (uiop:native-namestring directory) file)
+                   (is (= 0 status))
+                   (is (search "rows 0 to 1  function_definition" output))))
+               ;; And a kind of query that is nowhere.
+               (let ((ts:*query-directories* ts:*query-directories*))
+                 (multiple-value-bind (status output errors)
+                     (cli "objects" "-Q" (uiop:native-namestring directory) file)
+                   (declare (ignore output))
+                   (is (= 2 status))
+                   (is (search "textobjects.scm" errors)))))
+          (uiop:delete-directory-tree directory :validate t))))))
+
+(python-test cli-languages
+  (multiple-value-bind (status output) (cli "languages")
+    (is (= 0 status))
+    (is (search "python" output)))
+  (let ((document (first (cli-json "languages"))))
+    (let ((python (find "python" (json-get document "languages")
+                        :key (lambda (language) (json-get language "name"))
+                        :test #'string=)))
+      (is (not (null python)))
+      (is (integerp (json-get python "abi"))))))

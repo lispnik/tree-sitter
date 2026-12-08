@@ -381,6 +381,23 @@ Its pattern names the delimiters with `indent.open_delimiter` and
 `indent.avoid_last_matching_next`; the last of these needs `:width`. Columns
 count bytes (code units in UTF-16), with a tab as one.
 
+Text in another language is indented by that language's own query when
+you pass the injected trees and a function that finds the queries:
+
+```lisp
+(ts:tree-indents *indents* tree
+                 :width 4
+                 :injected (ts:injected-trees *injections* tree)
+                 :queries (lambda (language) (find-indents-query language)))
+```
+
+A line that starts inside an injected tree is indented by its query, from
+the column of the line the injected text starts on (without `:width`, from
+the level that line has).
+
+In a folds query `(#trim! @fold)` leaves the blank lines at the end of a
+node out of the fold, and `(#offset! @fold ...)` moves its ends.
+
 Grammars rarely ship these two kinds of query; editors keep their own.
 `(ts:load-query language "folds")` reads `folds.scm` from the query
 directories if you have one.
@@ -408,7 +425,9 @@ names are the query's own.
 - Several nodes captured under one name in one match make one object from
   the first to the last, and so does `(#make-range! "name" @from @to)`.
 - `(#offset! @name start-row start-column end-row end-column)` moves the
-  ends of an object.
+  ends of an object, and `(#trim! @name)` leaves the blank lines at its end
+  out. `(#trim! @name 1 1 1 1)` also trims blank lines at the start and
+  spaces at both ends; each `1` turns one of the four on.
 - `text-object-node` is the node an object is, or `nil` for an object made
   of several nodes or moved by `#offset!`.
 - `text-object-at` takes `:lookahead t` to return the next object when
@@ -445,8 +464,11 @@ the text in other languages, or its syntax trees:
   `*injection-depth-limit*` levels.
 - The query conventions are tree-sitter's: `injection.language`,
   `injection.content`, `injection.self`, `injection.parent`,
-  `injection.combined` and `injection.include-children`, plus
-  `(#downcase! @injection.language)`.
+  `injection.combined` and `injection.include-children`.
+- Neovim's directives work too: `#offset!` and `#trim!` on
+  `@injection.content`, and `#gsub!` and `#downcase!` on
+  `@injection.language`, for a name that has to be worked out of the text.
+  The highlighter honours them as well.
 
 ## Characters and bytes
 
@@ -492,23 +514,42 @@ many positions in one pass of your own if the text is large.
     pattern 0
       @name [0, 0] - [0, 1] identifier "x"
 
-    $ bin/cl-tree-sitter highlight hello.py           # coloured for a terminal
-    $ bin/cl-tree-sitter highlight --html hello.py    # <pre> with <span> classes
-    $ bin/cl-tree-sitter highlight -Q ~/queries hello.py
-    $ bin/cl-tree-sitter highlight --html --standalone --theme dark hello.py
-    $ bin/cl-tree-sitter highlight --theme 256 hello.py
-
     $ bin/cl-tree-sitter tags hello.py
     greet  function  def  [2, 4] - [2, 9]  def greet(name, punctuation="!"):
     print  call      ref  [4, 4] - [4, 9]  print("Hello, " + name + punctuation)
 
+| Command | What it prints | Query file it reads |
+|---------|----------------|---------------------|
+| `parse` | The syntax tree; `--sexp`, `--dot` or `--text` change its form | none |
+| `query` | The captures of a query given with `-q` or `-f` | none |
+| `highlight` | The file coloured for a terminal; `--html`, `--standalone`, `--theme` | `highlights.scm` |
+| `tags` | The names the file defines and uses | `tags.scm` |
+| `locals` | Local definitions, and what each reference refers to | `locals.scm` |
+| `folds` | The rows that can be folded | `folds.scm` |
+| `indents` | Each line with the indentation it should have; `-w N` for columns | `indents.scm` |
+| `objects` | Text objects; `-n NAME` for one kind | `textobjects.scm` |
+| `injections` | The text that is in another language | `injections.scm` |
+| `languages` | The grammars that can be loaded | none |
+
+    $ bin/cl-tree-sitter folds -Q ~/queries a.py b.py     # several files
+    $ bin/cl-tree-sitter indents -w 4 -f my-indents.scm a.py
+    $ bin/cl-tree-sitter objects -n function.outer --json a.py
+    $ bin/cl-tree-sitter parse --dot a.py | dot -Tsvg > a.svg
+    $ bin/cl-tree-sitter parse -e utf-16le windows.py
     $ echo 'puts 1' | bin/cl-tree-sitter parse --language ruby --sexp -
-    $ bin/cl-tree-sitter languages
-    $ bin/cl-tree-sitter help
 
-The language comes from the file extension unless `--language` is given.
-The exit status is 1 when the source has syntax errors (which are listed on
-standard error) and 2 when something else went wrong.
-
-`highlight` needs the grammar's `highlights.scm` and `tags` its `tags.scm`;
-`-Q DIR` adds a directory to look in, expecting `DIR/LANGUAGE/highlights.scm`.
+- **Language.** It comes from the file extension unless `--language` is
+  given, which then applies to every file.
+- **Queries.** A command reads its query file for the language from the
+  query directories; `-Q DIR` adds one, expecting `DIR/LANGUAGE/KIND.scm`.
+  `-q PATTERN` or `-f FILE` gives the query directly.
+- **Several files.** Each file's output follows a line `==> FILE <==`. A
+  file that cannot be read or parsed is reported and the rest are still
+  done.
+- **JSON.** `--json` writes one object per file, each on its own line, with
+  the file's name under `"file"`. Rows, columns and byte offsets count from
+  zero, and text outside ASCII is written as `\u` escapes.
+- **Encoding.** `-e` takes `utf-8` (the default), `utf-16le` or `utf-16be`.
+- **Exit status.** 0 on success, 1 when `parse` found syntax errors (listed
+  on standard error), 2 when something else went wrong; with several files,
+  the worst of them.

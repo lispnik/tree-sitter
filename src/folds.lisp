@@ -1,7 +1,9 @@
 ;;;; folds.lisp -- the parts of a document that can be folded away
 ;;;;
 ;;;; A folds query, by the convention editors share, captures as @fold each
-;;;; node that can be collapsed to its first line.
+;;;; node that can be collapsed to its first line.  (#trim! @fold) leaves
+;;;; the blank lines at the end of the node out of the fold, and
+;;;; (#offset! @fold ...) moves its ends; see directives.lisp.
 
 (in-package #:tree-sitter)
 
@@ -29,15 +31,18 @@ as @fold makes a fold if it covers more than one line; several nodes that
 cover the same lines make one fold, for the outermost of them.
 
 START-BYTE and END-BYTE limit the search to part of the document."
-  (let ((root (if (typep tree 'tree) (tree-root-node tree) tree))
-        (seen (make-hash-table :test 'equal))
-        (folds '()))
+  (let* ((root (if (typep tree 'tree) (tree-root-node tree) tree))
+         (document (make-document (node-tree root)))
+         (seen (make-hash-table :test 'equal))
+         (folds '()))
     (do-query-matches (match query root :start-byte start-byte :end-byte end-byte)
       (dolist (capture (match-captures match))
         (when (fold-capture-p (capture-name capture))
           (let* ((node (capture-node capture))
-                 (start (point-row (node-start-point node)))
-                 (end-point (node-end-point node))
+                 (extent (adjusted-extent query match (capture-name capture)
+                                          node document))
+                 (start (point-row (third extent)))
+                 (end-point (fourth extent))
                  ;; A node that ends at the start of a line does not reach it.
                  (end (if (and (zerop (point-column end-point))
                                (> (point-row end-point) start))

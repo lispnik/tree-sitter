@@ -9,7 +9,9 @@
 ;;;; A text object need not be one node.  Several nodes that one match
 ;;;; captures under one name make an object that reaches from the first to
 ;;;; the last, and so does (#make-range! "name" @from @to).  (#offset! @name
-;;;; start-row start-column end-row end-column) moves the ends of an object.
+;;;; start-row start-column end-row end-column) moves the ends of an object
+;;;; and (#trim! @name) leaves blank text at its ends out; see
+;;;; directives.lisp.
 
 (in-package #:tree-sitter)
 
@@ -46,84 +48,45 @@ or NIL if it is made of several nodes or was moved by #offset!."
                             :end (min (text-object-end-byte object) (length source))
                             :encoding (tree-encoding tree))))
 
-(defun nodes-extent (nodes)
-  "A list of the start byte, end byte, start point and end point of what
-reaches from the first of NODES to the last."
-  (let ((first (reduce (lambda (a b) (if (<= (node-start-byte a) (node-start-byte b)) a b))
-                       nodes))
-        (last (reduce (lambda (a b) (if (>= (node-end-byte a) (node-end-byte b)) a b))
-                      nodes)))
-    (list (node-start-byte first) (node-end-byte last)
-          (node-start-point first) (node-end-point last))))
-
-(defun offset-extent (extent offsets tree)
-  "EXTENT with its ends moved by OFFSETS, a list of rows and columns to add
-to the start and to the end.  A move to another row needs the text of TREE."
-  (destructuring-bind (start-byte end-byte start-point end-point) extent
-    (destructuring-bind (&optional (start-row 0) (start-column 0)
-                           (end-row 0) (end-column 0))
-        offsets
-      (let ((starts nil))
-        (flet ((moved (byte point rows columns)
-                 (if (zerop rows)
-                     (values (max 0 (+ byte columns))
-                             (make-point (point-row point)
-                                         (max 0 (+ (point-column point) columns))))
-                     (let* ((starts (or starts
-                                        (setf starts
-                                              (nth-value 1 (source-lines tree)))))
-                            (row (max 0 (min (+ (point-row point) rows)
-                                             (1- (length starts)))))
-                            (column (max 0 (+ (point-column point) columns))))
-                       (values (+ (aref starts row) column)
-                               (make-point row column))))))
-          (multiple-value-bind (new-start new-start-point)
-              (moved start-byte start-point start-row start-column)
-            (multiple-value-bind (new-end new-end-point)
-                (moved end-byte end-point end-row end-column)
-              (list new-start (max new-start new-end)
-                    new-start-point new-end-point))))))))
-
-(defun match-text-objects (query match tree)
+(defun match-text-objects (query match document)
   "The text objects of MATCH as an alist from name to a list of an extent
-(see NODES-EXTENT) and the node the object is, if it is one node."
+(a list of start byte, end byte, start point and end point) and the node the
+object is, if it is one node as the query found it."
   (let ((objects '()))
-    (flet ((object (name)
-             (assoc name objects :test #'string=))
-           (capture-name-of (argument)
+    (flet ((capture-name-of (argument)
              (and (consp argument) (second argument))))
       ;; Captures: several nodes under one name reach from first to last.
       (dolist (capture (match-captures match))
         (let ((name (capture-name capture)))
-          (unless (or (object name) (char= #\_ (char name 0)))
-            (let ((nodes (match-capture-all match name)))
-              (push (list name (nodes-extent nodes)
-                          (and (null (rest nodes)) (first nodes)))
+          (unless (or (assoc name objects :test #'string=)
+                      (char= #\_ (char name 0)))
+            (let ((nodes (match-capture-all match name))
+                  (changed nil))
+              (push (list name
+                          (extents-union
+                           (mapcar (lambda (node)
+                                     (multiple-value-bind (extent moved)
+                                         (adjusted-extent query match name node
+                                                          document)
+                                       (when moved (setf changed t))
+                                       extent))
+                                   nodes))
+                          (and (null (rest nodes)) (not changed) (first nodes)))
                     objects)))))
       (dolist (predicate (query-predicates query (match-pattern-index match)))
         (destructuring-bind (name &rest arguments) predicate
-          (cond ((and (string= name "make-range!") (stringp (first arguments)))
-                 (let* ((from (capture-name-of (second arguments)))
-                        (to (capture-name-of (third arguments)))
-                        (nodes (append (and from (match-capture-all match from))
-                                       (and to (match-capture-all match to)))))
-                   (when nodes
-                     (setf objects (remove (first arguments) objects
-                                           :key #'first :test #'string=))
-                     (push (list (first arguments) (nodes-extent nodes)
-                                 (and (null (rest nodes)) (first nodes)))
-                           objects))))
-                ((and (string= name "offset!") (capture-name-of (first arguments)))
-                 (let ((found (object (capture-name-of (first arguments))))
-                       (offsets (mapcar (lambda (argument)
-                                          (or (and (stringp argument)
-                                                   (ignore-errors
-                                                    (parse-integer argument)))
-                                              0))
-                                        (rest arguments))))
-                   (when found
-                     (setf (second found) (offset-extent (second found) offsets tree)
-                           (third found) nil))))))))
+          (when (and (string= name "make-range!") (stringp (first arguments)))
+            (let* ((from (capture-name-of (second arguments)))
+                   (to (capture-name-of (third arguments)))
+                   (nodes (append (and from (match-capture-all match from))
+                                  (and to (match-capture-all match to)))))
+              (when nodes
+                (setf objects (remove (first arguments) objects
+                                      :key #'first :test #'string=))
+                (push (list (first arguments)
+                            (extents-union (mapcar #'node-extent nodes))
+                            (and (null (rest nodes)) (first nodes)))
+                      objects)))))))
     objects))
 
 (defun text-object-wanted-p (name wanted)
@@ -143,11 +106,11 @@ them.  NAME limits the result to the objects of one name, such as
 \"function.outer\", or of a list of names.  START-BYTE and END-BYTE limit
 the search to the syntax that meets that part of the document."
   (let* ((root (if (typep tree 'tree) (tree-root-node tree) tree))
-         (tree (node-tree root))
+         (document (make-document (node-tree root)))
          (seen (make-hash-table :test 'equal))
          (objects '()))
     (do-query-matches (match query root :start-byte start-byte :end-byte end-byte)
-      (loop for (object-name extent node) in (match-text-objects query match tree)
+      (loop for (object-name extent node) in (match-text-objects query match document)
             do (destructuring-bind (start end start-point end-point) extent
                  (let ((key (list object-name start end)))
                    (when (and (text-object-wanted-p object-name name)

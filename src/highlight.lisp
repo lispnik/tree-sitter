@@ -475,12 +475,36 @@ injection.combined."
         when (pattern-has-setting-p query pattern "injection.combined")
           collect pattern))
 
-(defun downcased-language-p (query pattern)
-  "True if the pattern says (#downcase! @injection.language)."
-  (find-if (lambda (predicate)
-             (and (string= "downcase!" (first predicate))
-                  (equal '(:capture "injection.language") (second predicate))))
-           (query-predicates query pattern)))
+(defun clip-ranges (ranges extent)
+  "Those parts of RANGES that lie within EXTENT."
+  (destructuring-bind (start end start-point end-point) extent
+    (loop for range in ranges
+          for from = (max start (range-start-byte range))
+          for to = (min end (range-end-byte range))
+          when (< from to)
+            collect (make-range :start-byte from
+                                :start-point (if (= from (range-start-byte range))
+                                                 (range-start-point range)
+                                                 start-point)
+                                :end-byte to
+                                :end-point (if (= to (range-end-byte range))
+                                               (range-end-point range)
+                                               end-point)))))
+
+(defun content-node-ranges (query match node include-children document)
+  "The RANGEs of NODE, which MATCH captured as @injection.content, to parse:
+see CONTENT-RANGES, less what #offset! and #trim! leave out."
+  (multiple-value-bind (extent changed)
+      (adjusted-extent query match "injection.content" node document)
+    (cond ((not changed)
+           (content-ranges node include-children))
+          ((or include-children (zerop (node-child-count node)))
+           (destructuring-bind (start end start-point end-point) extent
+             (and (< start end)
+                  (list (make-range :start-byte start :start-point start-point
+                                    :end-byte end :end-point end-point)))))
+          (t
+           (clip-ranges (content-ranges node include-children) extent)))))
 
 (defun injection-entries (query root ranges everywhere resolve)
   "The injections that QUERY finds under ROOT and that meet RANGES, as a list
@@ -491,7 +515,8 @@ an injection for which it returns NIL is left out.  ANCHOR is a cons of the
 start and end byte of the syntax that the query matched.  EVERYWHERE has the
 indexes of the patterns whose pieces are to be combined.  A second value has
 those of the entries that are combined."
-  (let* ((combined (make-hash-table :test 'equal))
+  (let* ((document (make-document (node-tree root)))
+         (combined (make-hash-table :test 'equal))
          (touched (make-hash-table :test 'equal))
          (seen (make-hash-table :test 'equal))
          (entries '())
@@ -508,15 +533,15 @@ those of the entries that are combined."
                             (funcall resolve :parent nil))
                            (language-node
                             (funcall resolve :name
-                                     (if (downcased-language-p query pattern)
-                                         (string-downcase (node-text language-node))
-                                         (node-text language-node))))
+                                     (directed-text query match "injection.language"
+                                                    (node-text language-node))))
                            ((and setting (property-value setting))
                             (funcall resolve :name (property-value setting)))))
              (content (loop with include = (pattern-has-setting-p
                                             query pattern "injection.include-children")
                             for node in (match-capture-all match "injection.content")
-                            append (content-ranges node include)))
+                            append (content-node-ranges query match node include
+                                                        document)))
              ;; The smallest node that holds everything the pattern
              ;; captured: an edit anywhere in it counts, such as one to the
              ;; node that names the language.
