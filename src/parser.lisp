@@ -9,13 +9,26 @@
   (function nil)
   (condition nil))                      ; error raised by FUNCTION
 
-(defvar *loggers* (make-hash-table #+sbcl :synchronized #+sbcl t)
+(defvar *loggers* (make-hash-table)
   "Maps the address of a C parser to its LOGGER.")
+
+(define-lock *loggers-lock* "tree-sitter loggers")
+
+(defun find-logger (pointer)
+  (with-lock (*loggers-lock*)
+    (values (gethash (cffi:pointer-address pointer) *loggers*))))
+
+(defun (setf find-logger) (logger pointer)
+  (with-lock (*loggers-lock*)
+    (if logger
+        (setf (gethash (cffi:pointer-address pointer) *loggers*) logger)
+        (remhash (cffi:pointer-address pointer) *loggers*)))
+  logger)
 
 (cffi:defcallback log-message :void
     ((payload :pointer) (type :int) (message :pointer))
   #+sbcl (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((logger (gethash (cffi:pointer-address payload) *loggers*)))
+  (let ((logger (find-logger payload)))
     (when (and logger (not (logger-condition logger)))
       ;; An error must not unwind through the C parser, so it is kept and
       ;; signalled once the parse is over.
@@ -33,7 +46,7 @@
 
 (defmethod destructor ((parser parser))
   (lambda (pointer)
-    (remhash (cffi:pointer-address pointer) *loggers*)
+    (setf (find-logger pointer) nil)
     (ffi:ts-parser-delete pointer)))
 
 (defmethod print-object ((parser parser) stream)
@@ -61,7 +74,7 @@
 
 (defun parser-logger (parser)
   "The function PARSER reports its work to, or NIL."
-  (let ((logger (gethash (cffi:pointer-address (pointer parser)) *loggers*)))
+  (let ((logger (find-logger (pointer parser))))
     (and logger (logger-function logger))))
 
 (defun (setf parser-logger) (function parser)
@@ -75,7 +88,7 @@ signalled again when the parse ends.  FUNCTION must not exit non-locally in
 any other way, such as with THROW."
   (let ((pointer (pointer parser)))
     (cond (function
-           (setf (gethash (cffi:pointer-address pointer) *loggers*)
+           (setf (find-logger pointer)
                  (make-logger :function (as-function function)))
            (ffi:ts-parser-set-logger
             pointer (list 'ffi::payload pointer
@@ -84,13 +97,13 @@ any other way, such as with THROW."
            (ffi:ts-parser-set-logger
             pointer (list 'ffi::payload (cffi:null-pointer)
                           'ffi::log-function (cffi:null-pointer)))
-           (remhash (cffi:pointer-address pointer) *loggers*))))
+           (setf (find-logger pointer) nil))))
   function)
 
 (defun take-logger-error (parser)
   "The error PARSER's logger function raised during the last parse, if any,
 which is forgotten."
-  (let ((logger (gethash (cffi:pointer-address (pointer parser)) *loggers*)))
+  (let ((logger (find-logger (pointer parser))))
     (when logger
       (shiftf (logger-condition logger) nil))))
 

@@ -260,9 +260,19 @@ match is kept.  The function is called with the QUERY-MATCH followed by the
 predicate's arguments, each a string or a list (:CAPTURE NAME).  Predicates
 without a handler, such as #set!, accept every match.")
 
+(define-lock *handlers-lock* "tree-sitter query handlers")
+
+(defun find-handler (name table)
+  (with-lock (*handlers-lock*)
+    (values (gethash name table))))
+
+(defun (setf find-handler) (function name table)
+  (with-lock (*handlers-lock*)
+    (setf (gethash name table) function)))
+
 (defmacro define-predicate (name (match &rest lambda-list) &body body)
   "Define the query predicate #NAME.  BODY returns true to keep MATCH."
-  `(setf (gethash ,name *predicate-handlers*)
+  `(setf (find-handler ,name *predicate-handlers*)
          (lambda (,match ,@lambda-list) ,@body)))
 
 (defun argument-texts (match argument)
@@ -278,11 +288,14 @@ without a handler, such as #set!, accept every match.")
         (funcall quantifier (lambda (text) (funcall test text other)) texts)
         (funcall quantifier test texts (argument-texts match other)))))
 
-(defvar *scanners* (make-hash-table :test 'equal #+sbcl :synchronized #+sbcl t))
+(defvar *scanners* (make-hash-table :test 'equal))
+
+(define-lock *scanners-lock* "tree-sitter scanners")
 
 (defun scanner (regex)
-  (or (gethash regex *scanners*)
-      (setf (gethash regex *scanners*) (cl-ppcre:create-scanner regex))))
+  (with-lock (*scanners-lock*)
+    (or (gethash regex *scanners*)
+        (setf (gethash regex *scanners*) (cl-ppcre:create-scanner regex)))))
 
 (defun text-matches-p (text regex)
   (and (cl-ppcre:scan (scanner regex) text) t))
@@ -312,6 +325,123 @@ without a handler, such as #set!, accept every match.")
   (notany (lambda (text) (member text strings :test #'string=))
           (argument-texts match capture)))
 
+;;; Predicates that the queries written for Neovim use.
+
+(defun lua-pattern-regex (pattern)
+  "A regular expression that matches what the Lua PATTERN matches, as a
+string, or NIL if the pattern uses %b or %f or a class that has no like."
+  (let ((length (length pattern))
+        (i 0))
+    (flet ((quoted (char)
+             (if (or (alphanumericp char) (char= char #\Space))
+                 (string char)
+                 (format nil "\\~C" char)))
+           (class-body (char)
+             (case (char-downcase char)
+               (#\a "A-Za-z") (#\d "0-9") (#\l "a-z") (#\u "A-Z")
+               (#\s " \\t\\n\\r\\f\\x0B") (#\w "A-Za-z0-9")
+               (#\x "A-Fa-f0-9") (#\p "!-\\/:-@\\[-`{-~")
+               (#\c "\\x00-\\x1F\\x7F"))))
+      (catch 'unsupported
+        (with-output-to-string (out)
+          (write-string "(?s)" out)
+          (loop while (< i length)
+                do (let ((char (char pattern i)))
+                     (incf i)
+                     (case char
+                       (#\^ (write-string (if (= i 1) "^" "\\^") out))
+                       (#\$ (write-string (if (= i length) "\\z" "\\$") out))
+                       (#\- (write-string "*?" out))
+                       ((#\* #\+ #\? #\. #\( #\)) (write-char char out))
+                       (#\%
+                        (when (>= i length) (throw 'unsupported nil))
+                        (let* ((next (char pattern i))
+                               (body (class-body next)))
+                          (incf i)
+                          (cond ((member next '(#\b #\f)) (throw 'unsupported nil))
+                                ((digit-char-p next) (format out "\\~C" next))
+                                ((and body (alpha-char-p next))
+                                 (format out "[~:[~;^~]~A]" (upper-case-p next) body))
+                                (t (write-string (quoted next) out)))))
+                       (#\[
+                        (write-char #\[ out)
+                        (when (and (< i length) (char= #\^ (char pattern i)))
+                          (write-char #\^ out)
+                          (incf i))
+                        (loop with first = t
+                              do (when (>= i length) (throw 'unsupported nil))
+                                 (let ((member (char pattern i)))
+                                   (incf i)
+                                   (cond ((and (char= member #\]) (not first))
+                                          (return))
+                                         ((char= member #\%)
+                                          (when (>= i length) (throw 'unsupported nil))
+                                          (let* ((next (char pattern i))
+                                                 (body (class-body next)))
+                                            (incf i)
+                                            (cond ((and body (alpha-char-p next)
+                                                        (upper-case-p next))
+                                                   (case next
+                                                     (#\S (write-string "\\S" out))
+                                                     (#\D (write-string "\\D" out))
+                                                     (t (throw 'unsupported nil))))
+                                                  ((and body (alpha-char-p next))
+                                                   (write-string body out))
+                                                  (t (write-string (quoted next) out)))))
+                                         ((and (char= member #\-) (not first)
+                                               (< i length)
+                                               (char/= #\] (char pattern i)))
+                                          (write-char #\- out))
+                                         (t (write-string (quoted member) out))))
+                                 (setf first nil))
+                        (write-char #\] out))
+                       (t (write-string (quoted char) out))))))))))
+
+(defvar *lua-patterns* (make-hash-table :test 'equal))
+
+(defun text-matches-lua-pattern-p (text pattern)
+  "True if the Lua PATTERN is found in TEXT, and also if the pattern is one
+this library cannot read."
+  (let ((regex (with-lock (*scanners-lock*)
+                 (multiple-value-bind (known foundp) (gethash pattern *lua-patterns*)
+                   (if foundp
+                       known
+                       (setf (gethash pattern *lua-patterns*)
+                             (ignore-errors (lua-pattern-regex pattern))))))))
+    (or (null regex)
+        (text-matches-p text regex))))
+
+(define-predicate "lua-match?" (match capture pattern)
+  (compare-texts #'every #'text-matches-lua-pattern-p match capture pattern))
+(define-predicate "not-lua-match?" (match capture pattern)
+  (compare-texts #'every (complement #'text-matches-lua-pattern-p)
+                 match capture pattern))
+
+(define-predicate "contains?" (match capture &rest strings)
+  (every (lambda (text) (some (lambda (string) (search string text)) strings))
+         (argument-texts match capture)))
+
+(defun captured-nodes (match argument)
+  (and (consp argument) (match-capture-all match (second argument))))
+
+(defun has-ancestor-p (node types)
+  (loop for ancestor = (node-parent node) then (node-parent ancestor)
+        while ancestor
+        thereis (member (node-type ancestor) types :test #'string=)))
+
+(defun has-parent-p (node types)
+  (let ((parent (node-parent node)))
+    (and parent (member (node-type parent) types :test #'string=) t)))
+
+(define-predicate "has-ancestor?" (match capture &rest types)
+  (every (lambda (node) (has-ancestor-p node types)) (captured-nodes match capture)))
+(define-predicate "not-has-ancestor?" (match capture &rest types)
+  (notany (lambda (node) (has-ancestor-p node types)) (captured-nodes match capture)))
+(define-predicate "has-parent?" (match capture &rest types)
+  (every (lambda (node) (has-parent-p node types)) (captured-nodes match capture)))
+(define-predicate "not-has-parent?" (match capture &rest types)
+  (notany (lambda (node) (has-parent-p node types)) (captured-nodes match capture)))
+
 ;;; Property assertions: (#is? key value) and (#is-not? key value).
 ;;;
 ;;; Whether a property holds is decided per captured node by a handler for the
@@ -329,7 +459,7 @@ with NODE bound to a captured node and PROPERTY to the QUERY-PROPERTY being
 tested.  It returns true if the property holds for the node, false if it does
 not, and :UNKNOWN if that cannot be decided, in which case the assertion is
 ignored."
-  `(setf (gethash ,key *property-handlers*)
+  `(setf (find-handler ,key *property-handlers*)
          (lambda (,node ,property)
            (declare (ignorable ,node ,property))
            ,@body)))
@@ -341,7 +471,7 @@ The nodes are those of the capture named in the predicate, or else all the
 nodes MATCH captured."
   (let* ((strings (remove-if-not #'stringp arguments))
          (capture (second (find-if #'consp arguments)))
-         (handler (and strings (gethash (first strings) *property-handlers*))))
+         (handler (and strings (find-handler (first strings) *property-handlers*))))
     (or (null handler)
         (let ((property (make-query-property (first strings) (second strings)
                                              capture negated)))
@@ -360,7 +490,7 @@ nodes MATCH captured."
 (defun match-satisfies-predicates-p (query match)
   (loop for (name . arguments) in (aref (%predicates query)
                                         (match-pattern-index match))
-        for handler = (gethash name *predicate-handlers*)
+        for handler = (find-handler name *predicate-handlers*)
         always (or (null handler)
                    (apply handler match arguments))))
 

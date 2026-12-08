@@ -17,6 +17,7 @@ Commands:
   parse [options] FILE     Print the syntax tree of FILE
   query [options] FILE     Run a query on FILE and print its captures
   highlight [options] FILE Print FILE with syntax highlighting
+  tags [options] FILE      List the names FILE defines and uses
   languages                List the grammars that can be loaded
   help                     Show this message
 
@@ -35,13 +36,18 @@ Options for query:
   -q, --query PATTERN      The query, as a string
   -f, --query-file PATH    Read the query from a file
 
-Options for highlight:
+Options for highlight and tags:
   -Q, --queries DIR        Also look for query files in DIR/LANGUAGE/
+
+Options for highlight:
       --html               Write HTML instead of colouring for a terminal
+      --standalone         With --html, write a whole page with its stylesheet
+      --theme NAME         256 for a terminal with 256 colours; with
+                           --standalone, light (the default) or dark
 
 Grammars are shared libraries named libtree-sitter-NAME, searched for in the
 directories of TREE_SITTER_LIBDIR and in the usual library directories.
-Highlighting needs the grammar's highlights.scm, searched for in the
+Highlighting needs the grammar's highlights.scm and tags its tags.scm, searched for in the
 directories of TREE_SITTER_QUERY_DIR and in share/tree-sitter/queries next to
 the library directories.
 
@@ -69,6 +75,8 @@ Exit status: 0 on success, 1 if the source has syntax errors, 2 on failure.
     ("--query-file" "-f" :query-file t)
     ("--queries" "-Q" :queries t)
     ("--html" nil :html nil)
+    ("--standalone" nil :standalone nil)
+    ("--theme" nil :theme t)
     ("--help" "-h" :help nil)))
 
 (defun parse-arguments (arguments)
@@ -266,12 +274,47 @@ number of errors."
          (highlighter (or (ts:find-highlighter (ts:language-name language))
                           ;; Report where the query file was looked for.
                           (ts:load-highlighter language))))
-    (cond ((getf options :html)
-           (write-string "<pre class=\"ts-highlight\">")
-           (ts:write-highlighted-html highlighter tree)
-           (format t "</pre>~%"))
-          (t
-           (ts:write-highlighted-ansi highlighter tree)))
+    (let ((theme (getf options :theme)))
+      (unless (member theme '(nil "256" "light" "dark") :test #'equal)
+        (usage-error (format nil "Unknown theme ~S: use 256, light or dark." theme)))
+      (cond ((and (getf options :html) (getf options :standalone))
+             (let ((dark (equal theme "dark")))
+               (format t "<!DOCTYPE html>~%<html><head><meta charset=\"utf-8\">~%<style>~%")
+               (format t "pre.ts-highlight { background: ~:[#ffffff~;#0d1117~]; ~
+                          color: ~:[#24292f~;#e6edf3~]; padding: 1em; }~%"
+                       dark dark)
+               (ts:write-highlight-stylesheet
+                :theme (if dark ts:*html-theme-dark* ts:*html-theme*))
+               (format t "</style></head>~%<body><pre class=\"ts-highlight\">")
+               (ts:write-highlighted-html highlighter tree)
+               (format t "</pre></body></html>~%")))
+            ((getf options :html)
+             (write-string "<pre class=\"ts-highlight\">")
+             (ts:write-highlighted-html highlighter tree)
+             (format t "</pre>~%"))
+            (t
+             (ts:write-highlighted-ansi
+              highlighter tree
+              :theme (if (equal theme "256") ts:*ansi-theme-256* ts:*ansi-theme*)))))
+    0))
+
+(defun command-tags (options positional)
+  (when (getf options :queries)
+    (push (getf options :queries) ts:*query-directories*))
+  (let* ((tree (parse-input options positional))
+         (tags (ts:tree-tags (ts:load-query (ts:tree-language tree) "tags") tree))
+         (name-width (reduce #'max tags :key (lambda (tag) (length (ts:tag-name tag)))
+                                        :initial-value 4))
+         (kind-width (reduce #'max tags :key (lambda (tag) (length (ts:tag-kind tag)))
+                                        :initial-value 4)))
+    (dolist (tag tags)
+      (format t "~VA  ~VA  ~:[ref~;def~]  ~A - ~A  ~A~%"
+              name-width (ts:tag-name tag)
+              kind-width (ts:tag-kind tag)
+              (ts:tag-definition-p tag)
+              (format-point (ts:node-start-point (ts:tag-name-node tag)))
+              (format-point (ts:node-end-point (ts:tag-name-node tag)))
+              (ts:tag-line tag)))
     0))
 
 (defun command-languages (options positional)
@@ -304,6 +347,7 @@ status."
                 ((string= command "parse") (command-parse options positional))
                 ((string= command "query") (command-query options positional))
                 ((string= command "highlight") (command-highlight options positional))
+                ((string= command "tags") (command-tags options positional))
                 ((string= command "languages") (command-languages options positional))
                 (t (usage-error "Unknown command: ~A" command)))))
     (usage-error (e)

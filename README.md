@@ -63,7 +63,14 @@ The main entry points:
 | Queries   | `make-query`, `query-matches`, `query-captures`, `do-query-matches`, `define-predicate`, `make-query-cursor` |
 | Lookahead | `lookahead-symbol-names`, `make-lookahead-iterator`, `language-next-state` |
 | Locals    | `analyze-locals`, `node-local-definition`, `node-local-p`, `node-local-scope`, `definition-references` |
-| Highlight | `load-highlighter`, `make-highlighter`, `highlight-tree`, `highlight-string`, `update-highlights`, `write-highlighted-ansi`, `write-highlighted-html` |
+| Highlight | `load-highlighter`, `make-highlighter`, `highlight-tree`, `highlight-string`, `update-highlights`, `write-highlighted-ansi`, `write-highlighted-html`, `write-highlight-stylesheet` |
+| Tags      | `tree-tags`, `tag-name`, `tag-kind`, `tag-definition-p`, `tag-docs` |
+| Folds     | `tree-folds`, `fold-start-row`, `fold-end-row` |
+| Indents   | `tree-indents`, `line-indent` |
+| Text objects | `tree-text-objects`, `text-object-at`, `next-text-object`, `previous-text-object` |
+| Injections | `tree-injections`, `parse-injection`, `injected-trees` |
+| Query files | `load-query`, `*query-directories*` |
+| Characters | `character-byte-offset`, `byte-character-offset`, `character-point`, `make-string-edit`, `node-character-range` |
 
 Every exported function has a docstring. The raw C API is available in the
 package `tree-sitter/ffi`, where `ts_node_child` is `ts-node-child`.
@@ -71,7 +78,10 @@ package `tree-sitter/ffi`, where `ts_node_child` is `ts-node-child`.
 Things to know:
 
 - **Positions are bytes.** Offsets and columns count bytes of the encoded
-  source, not characters. Use `node-text` rather than `subseq`.
+  source, not characters. Use `node-text` rather than `subseq`, and see
+  [Characters and bytes](#characters-and-bytes) for converting.
+- **Threads.** Languages, queries and highlighters can be shared between
+  threads; see [Threads](#threads) for what cannot.
 - **Encodings.** The parse functions take `:encoding`, one of `:utf-8` (the
   default), `:utf-16le` and `:utf-16be`. With UTF-16 every offset and column
   is twice a UTF-16 code unit index, which is what editors that count code
@@ -143,6 +153,10 @@ Things to know:
 - **Predicates.** `#eq?`, `#match?`, `#any-of?` and their `not-`/`any-`
   variants are applied to matches. Regular expressions are CL-PPCRE's, which
   differ in small ways from the Rust syntax other tree-sitter hosts use.
+  So are the ones that queries written for Neovim use: `#lua-match?`,
+  `#contains?`, `#has-ancestor?` and `#has-parent?`, with their `not-`
+  variants. Lua patterns are translated; one that uses `%b` or `%f` lets
+  every match through.
   Other predicates are ignored unless you add them with `define-predicate`;
   `query-predicates` returns them all as data.
 - **Properties.** `query-property-settings` returns what a pattern declares
@@ -185,7 +199,19 @@ A reference resolves to the nearest earlier definition of the same name in
 its own scope, then in the enclosing ones. A scope pattern with
 `(#set! local.scope-inherits false)` does not see enclosing names. As in
 tree-sitter's highlighter, a name used before its definition stays
-unresolved, so hoisted declarations are not found.
+unresolved, unless the definition is hoisted.
+
+Two extensions of this library, for what the convention leaves out:
+
+- **Hoisting.** A hoisted definition is visible throughout its scope, like a
+  function declaration in JavaScript. `(ts:analyze-locals query root :hoist
+  '("function"))` hoists `@local.definition.function`; `:hoist t` hoists
+  everything; a pattern can say `(#set! local.definition-hoisted)`. An
+  earlier definition in the same scope still wins over a hoisted one.
+- **Whose scope.** A definition belongs to the innermost scope around it.
+  The name of a function lies inside the function's own scope, so say
+  `(#set! local.definition-scope "parent")` to give it to the scope outside,
+  or `"global"` for the outermost.
 
 Binding the result to `ts:*locals*` makes `(#is? local)` and
 `(#is-not? local)` take effect in other queries, for example to highlight
@@ -233,6 +259,7 @@ of spans that do not overlap, each with a highlight name such as
   first. Captures beginning with `_` are not highlights.
 - **Locals.** With a locals query, a use of a local name is highlighted like
   its definition, and `(#is? local)` / `(#is-not? local)` take effect.
+  `:hoist` is passed on to `analyze-locals`.
 - **Injections.** `@injection.content` marks text in another language, named
   by `@injection.language` or `(#set! injection.language "name")`;
   `injection.self`, `injection.parent`, `injection.combined` and
@@ -243,35 +270,214 @@ of spans that do not overlap, each with a highlight name such as
 - **Part of a document.** `:start-byte` and `:end-byte` limit the work and
   the result to a range, such as what is on screen.
 - **Rendering.** `write-highlighted-ansi` takes a `:theme`, an alist from
-  highlight names to ANSI colour parameters (`ts:*ansi-theme*`), falling back
-  from `function.builtin` to `function`. `write-highlighted-html` writes
-  class names such as `ts-function-builtin`; the CSS is yours.
+  highlight names to ANSI colour parameters, falling back from
+  `function.builtin` to `function`: `ts:*ansi-theme*` uses the 16 basic
+  colours and `ts:*ansi-theme-256*` the 256 colour palette.
+  `write-highlighted-html` writes class names such as `ts-function-builtin`,
+  and `write-highlight-stylesheet` writes the CSS for them from
+  `ts:*html-theme*` (light), `ts:*html-theme-dark*` or an alist of your own.
   `map-highlighted-text` is the building block for other output.
+- **What is remembered.** The analysis of local names and the trees of
+  injected text are kept with the tree. Highlighting another part of the
+  same tree does not repeat them, and `update-highlights` builds on them, so
+  pass the same `:injections` function each time.
 
 ### Updating highlights after an edit
 
 `update-highlights` brings a list of spans up to date after an edit and an
-incremental reparse, highlighting only the stretch that may have changed:
+incremental reparse, highlighting only what may have changed:
 
 ```lisp
 (ts:tree-edit tree edit)
 (let ((new-tree (ts:parse-string "python" new-source :old-tree tree)))
-  (multiple-value-bind (new-spans start end)
+  (multiple-value-bind (new-spans start end ranges)
       (ts:update-highlights *highlighter* spans tree new-tree edit)
-    ;; START and END bound the part of the new document to redraw.
+    ;; RANGES lists what was highlighted afresh, as (start . end) byte
+    ;; pairs; START and END bound them all.
     ...))
 ```
 
-It takes one `input-edit` or a list of them in the order applied. The
-stretch covers the edits, the ranges whose syntax changed, the tokens at its
-ends and any injection it touches; spans before it are shared with the old
-list and spans after it are moved. Two limits:
+It takes one `input-edit` or a list of them in the order applied. What it
+highlights afresh:
 
-- With a locals query the stretch runs to the end of the document, since a
-  changed definition alters the highlighting of the uses after it.
-- A predicate that tests the text of a node larger than a token is not
-  re-evaluated when text inside that node changes without a change of
-  syntax.
+- the edited text, out to the ends of the tokens it touched;
+- the ranges whose syntax changed;
+- nodes that a predicate of the highlights query tests, if their text
+  changed, however large they are;
+- with a locals query, the uses of names that the change may have defined or
+  undefined, wherever they are, and nothing else;
+- within injected text the same again. The injected trees are kept and
+  parsed incrementally, so an edit inside a large injection does not parse
+  or highlight all of it.
+
+Everything else is carried over: spans before the first change are shared
+with the old list and later ones are moved.
+
+What it still costs: the locals query is run over the whole new tree on each
+update; several edits passed together are treated as one stretch from the
+first to the last; and text injected in several pieces
+(`injection.combined`) is parsed and highlighted from scratch whenever an
+edit falls anywhere between its first piece and its last.
+
+## Tags
+
+`tree-tags` lists the names a document defines and uses, by a *tags query*
+in the convention of tree-sitter's tags tool: `@definition.KIND` or
+`@reference.KIND` on the whole construct, `@name` on its name, `@doc` on its
+documentation.
+
+```lisp
+(dolist (tag (ts:tree-tags (ts:load-query "python" "tags") tree))
+  (format t "~A ~A ~:[use~;definition~] ~A~%"
+          (ts:tag-name tag) (ts:tag-kind tag) (ts:tag-definition-p tag)
+          (ts:tag-line tag)))
+```
+
+- `#strip!` and `#select-adjacent!` are applied to the documentation.
+- There is one tag per name: a definition wins over a use.
+- A pattern that says `(#is-not? local)` makes no tag for local names. What
+  is local comes from `:locals`, a locals query, or from scopes and
+  definitions marked in the tags query itself.
+
+## Folds and indentation
+
+`tree-folds` returns the stretches of lines that a *folds query* marks with
+`@fold`, outermost first, one for each set of lines:
+
+```lisp
+(ts:tree-folds (ts:make-query "python" "[(function_definition) (class_definition)] @fold")
+               tree)
+;; => (#<FOLD class_definition, rows 1 to 7> #<FOLD function_definition, rows 2 to 6>)
+```
+
+`tree-indents` returns the indentation of every line by an *indents query*
+in the manner of nvim-treesitter, whose rules it follows: `@indent.begin`,
+`@indent.branch`, `@indent.dedent`, `@indent.end`, `@indent.zero`,
+`@indent.ignore`, `@indent.auto` and `@indent.align`, with
+`(#set! indent.immediate)` and `(#set! indent.start_at_same_line)`.
+`line-indent` does one line.
+
+```lisp
+(defvar *indents* (ts:make-query "python" "
+   [(function_definition) (if_statement)] @indent.begin
+   ((argument_list) @indent.align
+     (#set! indent.open_delimiter \"(\") (#set! indent.close_delimiter \")\"))
+   [\")\" (else_clause)] @indent.branch"))
+
+(ts:tree-indents *indents* tree :width 4)   ; => (0 4 8 10 4 ...)  columns
+(ts:tree-indents *indents* tree)            ; => (0 1 2 (:column 10) 1 ...)  levels
+```
+
+- With `:width`, the columns in one level, each entry is the column the
+  line should start in.
+- Without it each entry is a count of levels, or `(:column N)` for a line
+  that an `@indent.align` node lines up with its opening delimiter.
+- `nil` either way is a line to leave alone.
+
+An `@indent.align` node lines its inner lines up with what follows its
+opening delimiter, or indents them one level if the delimiter ends its line.
+Its pattern names the delimiters with `indent.open_delimiter` and
+`indent.close_delimiter`, and may set `indent.increment` and
+`indent.avoid_last_matching_next`; the last of these needs `:width`. Columns
+count bytes (code units in UTF-16), with a tab as one.
+
+Grammars rarely ship these two kinds of query; editors keep their own.
+`(ts:load-query language "folds")` reads `folds.scm` from the query
+directories if you have one.
+
+## Text objects
+
+`tree-text-objects` returns the parts of a document that a *text objects
+query* names, by the convention of nvim-treesitter-textobjects:
+`@function.outer`, `@function.inner`, `@parameter.inner` and so on. The
+names are the query's own.
+
+```lisp
+(defvar *objects* (ts:make-query "python" "
+   (function_definition body: (block) @function.inner) @function.outer
+   (parameters (identifier) @parameter.inner)"))
+
+(ts:tree-text-objects *objects* tree :name "function.outer")
+(ts:text-object-at *objects* tree "function.outer" byte)      ; innermost around BYTE
+(ts:next-text-object *objects* tree "parameter.inner" byte)   ; first that starts after
+(ts:previous-text-object *objects* tree "function.outer" byte :edge :end)
+```
+
+- A `text-object` has `text-object-name`, start and end bytes and points,
+  `text-object-range`, and `text-object-text`.
+- Several nodes captured under one name in one match make one object from
+  the first to the last, and so does `(#make-range! "name" @from @to)`.
+- `(#offset! @name start-row start-column end-row end-column)` moves the
+  ends of an object.
+- `text-object-node` is the node an object is, or `nil` for an object made
+  of several nodes or moved by `#offset!`.
+- `text-object-at` takes `:lookahead t` to return the next object when
+  nothing is around the position.
+
+## Injections
+
+The highlighter follows injections by itself. For anything else that wants
+the text in other languages, or its syntax trees:
+
+```lisp
+(defvar *injections* (ts:make-query "python" "
+   ((call function: (identifier) @_f
+          arguments: (argument_list (string (string_content) @injection.content)))
+    (#eq? @_f \"ruby\")
+    (#set! injection.language \"ruby\"))"))
+
+(ts:tree-injections *injections* tree)
+;; => (#<INJECTION ruby 6-12>)
+
+(ts:parse-injection (first *) tree)      ; => a Ruby TREE, or NIL without the grammar
+(ts:injected-trees *injections* tree)    ; => ((injection . tree) ...)
+```
+
+- An `injection` has `injection-language` (the name as the query gave it),
+  `injection-ranges`, `injection-combined-p` and `injection-text`.
+- The injected tree shares the document's text, and its positions are
+  positions in the document.
+- `parse-injection` takes `:language` to choose the grammar and `:old-tree`
+  to reparse incrementally after an edit.
+- `injected-trees` takes `:languages`, a function from a name to a language,
+  and `:queries`, a function from a language to its own injections query;
+  with the latter it follows injections inside injections, down to
+  `*injection-depth-limit*` levels.
+- The query conventions are tree-sitter's: `injection.language`,
+  `injection.content`, `injection.self`, `injection.parent`,
+  `injection.combined` and `injection.include-children`, plus
+  `(#downcase! @injection.language)`.
+
+## Characters and bytes
+
+Positions in this library are bytes of the encoded text. These convert, for
+any encoding the tree can have:
+
+```lisp
+(ts:character-byte-offset "a→b" 2)          ; => 4
+(ts:byte-character-offset "a→b" 4)          ; => 2
+(ts:character-point string index)           ; => a point, for an edit
+(ts:node-character-range node)              ; => start and end, for subseq
+(ts:make-string-edit old new start old-end new-end)   ; => an input-edit
+```
+
+`make-string-edit` is the usual way to tell a tree about a change made to a
+Lisp string. Each function reads the text up to the position, so convert
+many positions in one pass of your own if the text is large.
+
+## Threads
+
+- **Shared freely:** languages, queries, highlighters, and the registries
+  behind `load-language`, `find-highlighter`, `define-predicate` and
+  `define-property`.
+- **One thread at a time:** a parser, a cursor, a query cursor, a lookahead
+  iterator and a tree, including the nodes of that tree. This is
+  tree-sitter's own rule. To use a tree in another thread give it
+  `(ts:tree-copy tree)`, which is cheap; a copy starts without the remembered
+  highlighting state.
+- `free` may be called on the same object from several threads.
+- Callbacks (`parse-input` readers, progress functions, loggers, decoders)
+  run in the thread that made the call.
 
 ## Command line driver
 
@@ -289,6 +495,12 @@ list and spans after it are moved. Two limits:
     $ bin/cl-tree-sitter highlight hello.py           # coloured for a terminal
     $ bin/cl-tree-sitter highlight --html hello.py    # <pre> with <span> classes
     $ bin/cl-tree-sitter highlight -Q ~/queries hello.py
+    $ bin/cl-tree-sitter highlight --html --standalone --theme dark hello.py
+    $ bin/cl-tree-sitter highlight --theme 256 hello.py
+
+    $ bin/cl-tree-sitter tags hello.py
+    greet  function  def  [2, 4] - [2, 9]  def greet(name, punctuation="!"):
+    print  call      ref  [4, 4] - [4, 9]  print("Hello, " + name + punctuation)
 
     $ echo 'puts 1' | bin/cl-tree-sitter parse --language ruby --sexp -
     $ bin/cl-tree-sitter languages
@@ -298,5 +510,5 @@ The language comes from the file extension unless `--language` is given.
 The exit status is 1 when the source has syntax errors (which are listed on
 standard error) and 2 when something else went wrong.
 
-`highlight` needs the grammar's `highlights.scm`; `-Q DIR` adds a directory
-to look in, expecting `DIR/LANGUAGE/highlights.scm`.
+`highlight` needs the grammar's `highlights.scm` and `tags` its `tags.scm`;
+`-Q DIR` adds a directory to look in, expecting `DIR/LANGUAGE/highlights.scm`.

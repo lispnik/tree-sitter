@@ -201,6 +201,7 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:scope-definitions
    #:local-definition #:local-definition-p #:definition-name #:definition-node
    #:definition-kind #:definition-value-node #:definition-scope
+   #:definition-hoisted-p
    #:definition-references
    #:local-reference #:local-reference-p #:reference-name #:reference-node
    #:reference-scope #:reference-definition
@@ -210,10 +211,34 @@ The C function ts_foo_bar is TS-FOO-BAR here.")
    #:highlighter #:make-highlighter #:load-highlighter #:find-highlighter
    #:register-highlighter #:highlighter-not-found #:*query-directories*
    #:highlighter-language #:highlighter-highlights #:highlighter-locals
-   #:highlighter-injections
+   #:highlighter-injections #:highlighter-hoist
    #:highlight-tree #:highlight-string #:update-highlights
    #:map-highlighted-text
    #:highlight-span #:highlight-span-p #:span-start-byte #:span-end-byte
    #:span-name #:span-language
    #:write-highlighted-ansi #:write-highlighted-html #:*ansi-theme*
-   #:*injection-depth-limit*))
+   #:*ansi-theme-256* #:*html-theme* #:*html-theme-dark*
+   #:write-highlight-stylesheet
+   #:*injection-depth-limit* #:query-file-not-found-directories
+   ;; tags
+   #:tree-tags #:load-query #:query-file-not-found
+   #:query-file-not-found-name #:query-file-not-found-file
+   ;; folds and indentation
+   #:tree-folds #:fold #:fold-p #:fold-start-row #:fold-end-row #:fold-node
+   #:tree-indents #:line-indent
+   ;; text objects
+   #:tree-text-objects #:text-object-at #:next-text-object
+   #:previous-text-object #:text-object #:text-object-p #:text-object-name
+   #:text-object-start-byte #:text-object-end-byte #:text-object-start-point
+   #:text-object-end-point #:text-object-node #:text-object-range
+   #:text-object-text
+   ;; injections
+   #:tree-injections #:parse-injection #:injected-trees #:injection
+   #:injection-p #:injection-language #:injection-ranges
+   #:injection-combined-p #:injection-start-byte #:injection-end-byte
+   #:injection-text
+   #:tag #:tag-p #:tag-name #:tag-kind #:tag-definition-p #:tag-node
+   #:tag-name-node #:tag-line #:tag-docs
+   ;; characters and bytes
+   #:character-byte-offset #:byte-character-offset #:character-point
+   #:make-string-edit #:node-character-range))

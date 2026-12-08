@@ -21,13 +21,10 @@ TREE_SITTER_LIBDIR environment variable.")
 (defvar *languages* (make-hash-table :test 'equal)
   "Loaded languages by name.")
 
-(defvar *languages-lock*
-  #+sbcl (sb-thread:make-mutex :name "tree-sitter languages")
-  #-sbcl nil)
+(define-lock *languages-lock* "tree-sitter languages")
 
 (defmacro with-languages-lock (&body body)
-  #+sbcl `(sb-thread:with-recursive-lock (*languages-lock*) ,@body)
-  #-sbcl `(progn ,@body))
+  `(with-lock (*languages-lock*) ,@body))
 
 (defun library-suffixes ()
   (cond ((uiop:os-macosx-p) '("dylib" "so"))

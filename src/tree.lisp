@@ -9,7 +9,13 @@
            :documentation "The octets the tree was parsed from, or NIL.")
    (encoding :initarg :encoding :initform :utf-8 :reader tree-encoding
              :documentation "The encoding of the source: :UTF-8, :UTF-16LE or
-:UTF-16BE."))
+:UTF-16BE.")
+   (edited-source :initform nil :accessor %tree-edited-source
+                  :documentation "The source as it was before the first
+TREE-EDIT, for working out what an edit changed.")
+   (highlightings :initform '() :accessor %tree-highlightings
+                  :documentation "What highlighting this tree has left behind
+for the next time, by highlighter; see highlight.lisp."))
   (:documentation "A syntax tree. Nodes keep their tree alive."))
 
 (defmethod destructor ((tree tree))
@@ -89,6 +95,8 @@ dropped, since it no longer matches the node positions.  Returns TREE."
   (cffi:with-foreign-object (c-edit '(:struct ffi:ts-input-edit))
     (ffi:write-input-edit edit c-edit)
     (ffi:ts-tree-edit (pointer tree) c-edit))
+  (when (tree-source tree)
+    (setf (%tree-edited-source tree) (tree-source tree)))
   (setf (tree-source tree) nil)
   tree)
 

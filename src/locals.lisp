@@ -23,7 +23,9 @@
   (node nil :read-only t)
   (parent nil)
   (inherits-p t :read-only t)
-  (definitions '()))
+  (definitions '())
+  ;; The definitions again, by name, for looking one up.
+  (table nil))
 
 (defstruct (local-definition (:conc-name definition-) (:copier nil))
   "A place where a name is introduced."
@@ -31,6 +33,13 @@
   (node nil :read-only t)
   (kind nil :read-only t)
   (value-node nil :read-only t)
+  (hoisted-p nil :read-only t)
+  (placement nil :read-only t)
+  ;; Where the definition and its value were when the tree was analysed,
+  ;; as conses of start and end byte.  These outlive an edit of the tree,
+  ;; which the nodes do not.
+  (extent nil :read-only t)
+  (value-extent nil :read-only t)
   (scope nil)
   (references '()))
 
@@ -146,29 +155,75 @@ all the scopes, outermost first."
       (when (node-contains-p (scope-node scope) node)
         (setf found scope)))))
 
+(defun scope-named (scope name)
+  "The definitions of NAME in SCOPE, in document order."
+  (let ((table (scope-table scope)))
+    (if table
+        (values (gethash name table))
+        (remove name (scope-definitions scope)
+                :key #'definition-name :test-not #'string=))))
+
+(defun index-scope (scope)
+  (let ((table (make-hash-table :test 'equal)))
+    (dolist (definition (reverse (scope-definitions scope)))
+      (push definition (gethash (definition-name definition) table)))
+    (setf (scope-table scope) table)))
+
+(defun map-innermost-scopes (function scopes items key)
+  "Call FUNCTION with each of ITEMS and the innermost of SCOPES that holds
+the node KEY gives for it.  SCOPES are ordered outermost first, as by
+NEST-SCOPES, and ITEMS by where their nodes start."
+  (let ((stack (list (first scopes)))
+        (pending (rest scopes)))
+    (dolist (item items)
+      (let* ((node (funcall key item))
+             (start (node-start-byte node)))
+        ;; Open the scopes that start at or before this node ...
+        (loop while (and pending
+                         (<= (node-start-byte (scope-node (first pending))) start))
+              do (let ((scope (pop pending)))
+                   (loop while (and (rest stack)
+                                    (<= (node-end-byte (scope-node (first stack)))
+                                        (node-start-byte (scope-node scope))))
+                         do (pop stack))
+                   (push scope stack)))
+        ;; ... and close those that ended before it.
+        (loop while (and (rest stack)
+                         (<= (node-end-byte (scope-node (first stack))) start)
+                         (not (node-contains-p (scope-node (first stack)) node)))
+              do (pop stack))
+        (funcall function item
+                 (or (find-if (lambda (scope)
+                                (node-contains-p (scope-node scope) node))
+                              stack)
+                     (first scopes)))))))
+
 (defun visible-definition (reference)
   "The definition that REFERENCE refers to, or NIL.  Scopes are searched from
 the innermost outwards, stopping after one that does not inherit.  A
 definition counts if it comes before the reference and the reference is not
-part of the value being given to it; the nearest such definition wins."
+part of the value being given to it; the nearest such definition wins.  If a
+scope has none, a hoisted definition anywhere in it will do."
   (let ((name (reference-name reference))
         (start (node-start-byte (reference-node reference))))
     (loop for scope = (reference-scope reference) then (scope-parent scope)
           while scope
           do (let ((best nil))
-               (dolist (definition (scope-definitions scope))
+               (dolist (definition (scope-named scope name))
                  (let ((value (definition-value-node definition)))
-                   (when (and (string= name (definition-name definition))
-                              (<= (node-start-byte (definition-node definition)) start)
+                   (when (and (<= (node-start-byte (definition-node definition)) start)
                               (or (null value) (>= start (node-end-byte value)))
                               (or (null best)
                                   (> (node-start-byte (definition-node definition))
                                      (node-start-byte (definition-node best)))))
                      (setf best definition))))
-               (when best (return best)))
+               (when best (return best))
+               (let ((hoisted (find-if #'definition-hoisted-p
+                                       (scope-named scope name))))
+                 (when hoisted (return hoisted))))
              (unless (scope-inherits-p scope) (return nil)))))
 
-(defun analyze-locals (query node)
+(defun analyze-locals (query node &key hoist)
   "Run the locals QUERY on NODE and return a LOCALS object describing the
 scopes under NODE, the names defined in them and what each reference refers
 to.  NODE itself is always a scope.
@@ -180,7 +235,18 @@ of enclosing scopes.
 
 A reference is resolved to the nearest earlier definition of the same name in
 its own scope or, failing that, in the enclosing ones.  So a name used before
-it is defined is left unresolved, as tree-sitter's own highlighter does.
+it is defined is left unresolved, as tree-sitter's own highlighter does,
+unless the definition is hoisted: visible throughout its scope, like a
+function declaration in JavaScript.  A definition belongs to the innermost scope around it, unless its pattern
+says (#set! local.definition-scope \"parent\"), for the scope outside that
+one, as the name of a function needs when the function is itself a scope, or
+(#set! local.definition-scope \"global\"), for the outermost.
+
+A definition is hoisted if its pattern
+says (#set! local.definition-hoisted), an extension of this library, or if
+HOIST says so: T hoists every definition, and a list of kinds hoists those,
+as in (\"function\" \"class\") for @local.definition.function and
+@local.definition.class.
 
 The tree must have its source text attached."
   (let* ((root (make-local-scope :node node))
@@ -207,9 +273,30 @@ The tree must have its source text attached."
                          scopes)))
                 (:definition
                  (unless (gethash (node-key captured) definition-table)
-                   (let ((definition (make-local-definition
-                                      :name (node-text captured) :node captured
-                                      :kind kind :value-node value)))
+                   (let ((definition
+                           (make-local-definition
+                            :name (node-text captured) :node captured
+                            :kind kind :value-node value
+                            :extent (cons (node-start-byte captured)
+                                          (node-end-byte captured))
+                            :value-extent (and value
+                                               (cons (node-start-byte value)
+                                                     (node-end-byte value)))
+                            :placement
+                            (let ((setting (find "local.definition-scope"
+                                                 (query-property-settings
+                                                  query (match-pattern-index match))
+                                                 :key #'property-key
+                                                 :test #'string=)))
+                              (and setting (property-value setting)))
+                            :hoisted-p
+                            (and (or (eq hoist t)
+                                     (and kind (member kind hoist :test #'string=))
+                                     (find "local.definition-hoisted"
+                                           (query-property-settings
+                                            query (match-pattern-index match))
+                                           :key #'property-key :test #'string=))
+                                 t))))
                      (setf (gethash (node-key captured) definition-table) definition)
                      (push definition definitions))))
                 (:reference
@@ -225,16 +312,26 @@ The tree must have its source text attached."
             definitions (in-document-order definitions #'definition-node)
             references (in-document-order references #'reference-node)))
     ;; Put each definition in its scope.
-    (dolist (definition definitions)
-      (let ((scope (innermost-scope scopes (definition-node definition))))
-        (setf (definition-scope definition) scope)
-        (push definition (scope-definitions scope))))
+    (map-innermost-scopes
+     (lambda (definition scope)
+       (let ((placement (definition-placement definition)))
+        ;; The name of a function lies within the function's own scope but
+        ;; belongs to the one around it.
+        (cond ((equal placement "parent")
+               (setf scope (or (scope-parent scope) scope)))
+              ((equal placement "global")
+               (setf scope root)))
+         (setf (definition-scope definition) scope)
+         (push definition (scope-definitions scope))))
+     scopes definitions #'definition-node)
     (dolist (scope scopes)
-      (setf (scope-definitions scope) (nreverse (scope-definitions scope))))
+      (setf (scope-definitions scope) (nreverse (scope-definitions scope)))
+      (index-scope scope))
     ;; Resolve the references.
+    (map-innermost-scopes
+     (lambda (reference scope) (setf (reference-scope reference) scope))
+     scopes references #'reference-node)
     (dolist (reference references)
-      (setf (reference-scope reference)
-            (innermost-scope scopes (reference-node reference)))
       (let ((definition
               ;; A node that is itself a definition refers to itself.
               (or (gethash (node-key (reference-node reference)) definition-table)

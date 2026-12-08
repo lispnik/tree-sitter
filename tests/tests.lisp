@@ -2173,10 +2173,12 @@ afresh as a list of (start end document-length)."
                            '((12 1 "z") (12 1 "a") (0 1 "m") (0 1 "n")
                              (20 5 "") (6 0 "q = 2
 ")))))
-      ;; With locals, everything from the change on is highlighted again.
+      ;; Renaming the parameter reaches its uses in the function, and no
+      ;; further.
       (destructuring-bind (start end length) (first stretches)
         (is (<= start 12))
-        (is (= end length))))))
+        (is (<= 38 end))
+        (is (< end length))))))
 
 (python-test update-highlights-injections
   (let ((self (ts:make-highlighter
@@ -2222,3 +2224,1476 @@ afresh as a list of (start end document-length)."
                                  (#set! injection.combined))")))
     (is (equal '(("2" "number"))
                (highlight combined "py('[1,'); x = 0; py('2]')" :start-byte 12)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Characters and bytes
+
+(test character-offsets
+  (let ((text (format nil "a→𝄞b~%é = 1")))
+    ;; UTF-8: a is 1 byte, → is 3, 𝄞 is 4, é is 2.
+    (is (equal '(0 1 4 8 9 10 12 13)
+               (loop for index from 0 to 7
+                     collect (ts:character-byte-offset text index))))
+    (is (= 16 (ts:character-byte-offset text (length text))))
+    ;; UTF-16: two bytes each, four for 𝄞.
+    (is (equal '(0 2 4 8 10 12 14)
+               (loop for index from 0 to 6
+                     collect (ts:character-byte-offset text index
+                                                       :encoding :utf-16le))))
+    ;; And back, from a string or from octets.
+    (dolist (encoding '(:utf-8 :utf-16le :utf-16be))
+      (let ((octets (babel:string-to-octets text :encoding encoding)))
+        (dotimes (index (1+ (length text)))
+          (let ((offset (ts:character-byte-offset text index :encoding encoding)))
+            (is (= index (ts:byte-character-offset text offset :encoding encoding)))
+            (is (= index (ts:byte-character-offset octets offset :encoding encoding)))
+            ;; The point agrees with the one worked out from bytes.
+            (is (equalp (ts:byte-offset-point octets offset :encoding encoding)
+                        (ts:character-point text index :encoding encoding)))))))
+    (is (point= (ts:character-point text 3) 0 8))
+    (is (point= (ts:character-point text 6) 1 2))
+    (is (point= (ts:character-point text 5) 1 0))
+    (is (= 0 (ts:character-byte-offset "" 0)))
+    (is (= 0 (ts:byte-character-offset "" 0)))))
+
+(python-test node-character-range
+  (let ((text (format nil "s = 'é→'~%name = s")))
+    (dolist (encoding '(:utf-8 :utf-16le))
+      (let* ((tree (ts:parse-string *python* text :encoding encoding))
+             (root (ts:tree-root-node tree)))
+        (ts:do-tree (node root)
+          (multiple-value-bind (start end) (ts:node-character-range node)
+            (is (string= (ts:node-text node) (subseq text start end)))))
+        (is (equal '(4 8) (multiple-value-list
+                           (ts:node-character-range (find-node root "string")))))))
+    (signals ts:missing-source
+      (ts:node-character-range
+       (ts:tree-root-node (ts:parse-input *python* (chunk-reader text 100)))))))
+
+(python-test string-edit
+  ;; An edit given in characters, in text where they differ from bytes.
+  (let* ((old (format nil "s = 'é→'~%x = 1"))
+         (new (format nil "s = 'é→𝄞!'~%x = 1"))
+         (edit (ts:make-string-edit old new 7 7 9)))
+    (is (= 10 (ts:input-edit-start-byte edit)))
+    (is (= 10 (ts:input-edit-old-end-byte edit)))
+    (is (= 15 (ts:input-edit-new-end-byte edit)))
+    (is (point= (ts:input-edit-start-point edit) 0 10))
+    (is (point= (ts:input-edit-new-end-point edit) 0 15))
+    (dolist (encoding '(:utf-8 :utf-16le))
+      (let ((tree (ts:parse-string *python* old :encoding encoding)))
+        (ts:tree-edit tree (ts:make-string-edit old new 7 7 9 :encoding encoding))
+        (is (string= (ts:node-string (ts:tree-root-node
+                                      (ts:parse-string *python* new :encoding encoding)))
+                     (ts:node-string (ts:tree-root-node
+                                      (ts:parse-string *python* new :old-tree tree
+                                                                    :encoding encoding)))))))
+    ;; A replacement that spans lines.
+    (let* ((old (format nil "a = 1~%b = 2~%c = 3"))
+           (new "a = 1; c = 3")
+           (edit (ts:make-string-edit old new 5 12 7)))
+      (is (point= (ts:input-edit-old-end-point edit) 2 0))
+      (is (point= (ts:input-edit-new-end-point edit) 0 7)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Tags
+
+(defparameter *tags-query*
+  "(class_definition name: (identifier) @name) @definition.class
+(function_definition name: (identifier) @name) @definition.function
+(call function: [(identifier) @name
+                 (attribute attribute: (identifier) @name)]) @reference.call")
+
+(defparameter *tags-source*
+  (format nil "~
+# Says hello.
+# Politely.
+def greet(name):
+    print('Hello', name)
+
+class Greeter:
+    def run(self):
+        greet(self.name.upper())
+"))
+
+(defun tag-list (tags)
+  (mapcar (lambda (tag)
+            (list (ts:tag-name tag) (ts:tag-kind tag)
+                  (if (ts:tag-definition-p tag) :def :ref)))
+          tags))
+
+(python-test tags
+  (let* ((tree (ts:parse-string *python* *tags-source*))
+         (query (ts:make-query *python* *tags-query*))
+         (tags (ts:tree-tags query tree)))
+    (is (every #'ts:tag-p tags))
+    (is (equal '(("greet" "function" :def) ("print" "call" :ref)
+                 ("Greeter" "class" :def) ("run" "function" :def)
+                 ("greet" "call" :ref) ("upper" "call" :ref))
+               (tag-list tags)))
+    (let ((greet (first tags)) (call (fifth tags)))
+      (is (string= "def greet(name):" (ts:tag-line greet)))
+      (is (string= "function_definition" (ts:node-type (ts:tag-node greet))))
+      (is (string= "identifier" (ts:node-type (ts:tag-name-node greet))))
+      (is (point= (ts:node-start-point (ts:tag-name-node greet)) 2 4))
+      (is (null (ts:tag-docs greet)))
+      ;; The line is trimmed.
+      (is (string= "greet(self.name.upper())" (ts:tag-line call)))
+      (is (string= "call" (ts:node-type (ts:tag-node call))))
+      (is (search "call use of greet [7, 8]" (princ-to-string call)))
+      (is (search "function definition of greet" (princ-to-string greet))))
+    ;; A node, or part of the document.
+    (is (equal '(("Greeter" "class" :def) ("run" "function" :def)
+                 ("greet" "call" :ref) ("upper" "call" :ref))
+               (tag-list (ts:tree-tags query (find-node (ts:tree-root-node tree)
+                                                        "class_definition")))))
+    (is (equal '(("greet" "function" :def) ("print" "call" :ref))
+               (tag-list (ts:tree-tags query tree :end-byte 60))))
+    ;; Patterns without a @name make no tags.
+    (is (null (ts:tree-tags (ts:make-query *python* "(call) @reference.call") tree)))
+    (is (null (ts:tree-tags query (ts:parse-string *python* ""))))
+    ;; In another encoding.
+    (let ((wide (ts:tree-tags query (ts:parse-string *python* *tags-source*
+                                                     :encoding :utf-16le))))
+      (is (equal (tag-list tags) (tag-list wide)))
+      (is (equal (mapcar #'ts:tag-line tags) (mapcar #'ts:tag-line wide))))
+    (signals ts:missing-source
+      (ts:tree-tags query (ts:parse-input *python* (chunk-reader *tags-source* 100))))))
+
+(python-test tags-docs
+  (let ((tree (ts:parse-string *python* *tags-source*)))
+    (flet ((docs (query)
+             (ts:tag-docs (first (ts:tree-tags (ts:make-query *python* query) tree)))))
+      ;; The comments before a function, as they are ...
+      (is (string= (format nil "# Says hello.~%# Politely.")
+                   (docs "((comment)+ @doc . (function_definition name: (identifier) @name)
+                           @definition.function)")))
+      ;; ... and with the comment signs taken off.
+      (is (string= (format nil "Says hello.~%Politely.")
+                   (docs "((comment)+ @doc . (function_definition name: (identifier) @name)
+                           @definition.function
+                          (#strip! @doc \"^#\\\\s*\"))")))))
+  ;; Only the comments right next to the definition count.
+  (let ((tree (ts:parse-string *python* (format nil "# far away~%~%# near~%# nearer~%def f():~%    pass~%"))))
+    (flet ((docs (query)
+             (ts:tag-docs (first (ts:tree-tags (ts:make-query *python* query) tree)))))
+      (is (string= (format nil "# far away~%# near~%# nearer")
+                   (docs "((comment)+ @doc (function_definition name: (identifier) @name)
+                           @definition.function)")))
+      (is (string= (format nil "# near~%# nearer")
+                   (docs "((comment)+ @doc (function_definition name: (identifier) @name)
+                           @definition.function
+                          (#select-adjacent! @doc @definition.function))"))))))
+
+(python-test tags-skip-locals
+  (let ((tree (ts:parse-string *python* (format nil "def run(callback):~%    callback()~%    other()~%callback()~%")))
+        (asserting "(function_definition name: (identifier) @name) @definition.function
+                    ((call function: (identifier) @name) @reference.call
+                     (#is-not? local))")
+        (locals "(function_definition) @local.scope
+                 (parameters (identifier) @local.definition)"))
+    (flet ((tags (query &rest options)
+             (tag-list (apply #'ts:tree-tags (ts:make-query *python* query) tree
+                              options))))
+      ;; Without knowing what is local, every call is a tag.
+      (is (equal '(("run" "function" :def) ("callback" "call" :ref)
+                   ("other" "call" :ref) ("callback" "call" :ref))
+                 (tags asserting)))
+      ;; A pattern that says so leaves local names out, going by a locals
+      ;; query or by scopes and definitions marked in the tags query itself.
+      (is (equal '(("run" "function" :def) ("other" "call" :ref)
+                   ("callback" "call" :ref))
+                 (tags asserting :locals (ts:make-query *python* locals))))
+      (is (equal '(("run" "function" :def) ("other" "call" :ref)
+                   ("callback" "call" :ref))
+                 (tags (concatenate 'string asserting locals))))
+      ;; A pattern that does not say so is not affected.
+      (is (equal '(("run" "function" :def) ("callback" "call" :ref)
+                   ("other" "call" :ref) ("callback" "call" :ref))
+                 (tags (concatenate 'string *tags-query* locals))))
+      ;; Hoisting counts here too.
+      (is (equal '(("run" "function" :def) ("other" "call" :ref))
+                 (tags asserting
+                       :locals (ts:make-query *python* "(assignment left: (identifier) @local.definition)
+                                                        (parameters (identifier) @local.definition)")
+                       :hoist t)
+                 ) "run's parameter is local to the module when there are no scopes"))))
+
+(python-test tags-one-per-name
+  ;; A name matched as a definition and as a use is a definition, whichever
+  ;; pattern comes first; otherwise the first pattern wins.
+  (let ((tree (ts:parse-string *python* (format nil "def f():~%    pass~%f()~%"))))
+    (flet ((tags (query)
+             (mapcar (lambda (tag)
+                       (list (ts:tag-name tag) (ts:tag-kind tag)
+                             (ts:tag-definition-p tag)))
+                     (ts:tree-tags (ts:make-query *python* query) tree))))
+      (is (equal '(("f" "function" t) ("f" "name" nil))
+                 (tags "((identifier) @name) @reference.name
+                        (function_definition name: (identifier) @name) @definition.function")))
+      (is (equal '(("f" "function" t) ("f" "name" nil))
+                 (tags "(function_definition name: (identifier) @name) @definition.function
+                        ((identifier) @name) @reference.name")))
+      (is (equal '(("f" "name" nil) ("f" "name" nil))
+                 (tags "((identifier) @name) @reference.name
+                        (call function: (identifier) @name) @reference.call"))))))
+
+(python-test tags-query-files
+  (signals ts:query-file-not-found
+    (ts:load-query *python* "tags" :directory "/nonexistent-queries/"))
+  (uiop:with-temporary-file (:pathname marker)
+    (let ((directory (uiop:ensure-directory-pathname
+                      (format nil "~A-tags/python" (uiop:native-namestring marker)))))
+      (ensure-directories-exist directory)
+      (unwind-protect
+           (progn
+             (with-open-file (stream (merge-pathnames "tags.scm" directory)
+                                     :direction :output)
+               (write-string *tags-query* stream))
+             (is (= 6 (length (ts:tree-tags (ts:load-query "python" "tags"
+                                                           :directory directory)
+                                            (ts:parse-string *python* *tags-source*)))))
+             (let ((ts:*query-directories*
+                     (list (uiop:pathname-parent-directory-pathname directory))))
+               (is (typep (ts:load-query *python* "tags") 'ts:query))
+               (signals ts:query-file-not-found (ts:load-query *python* "folds"))))
+        (uiop:delete-directory-tree
+         (uiop:pathname-parent-directory-pathname directory) :validate t)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Hoisted definitions
+
+(defparameter *hoist-query*
+  "(function_definition) @local.scope
+((function_definition name: (identifier) @local.definition.function)
+ (#set! local.definition-scope \"parent\"))
+(parameters (identifier) @local.definition.parameter)
+(assignment left: (identifier) @local.definition.var)
+(identifier) @local.reference")
+
+(defparameter *hoist-source*
+  (format nil "~
+helper()
+v
+def helper():
+    return later() + v
+def later():
+    pass
+v = 1
+helper()
+"))
+
+(python-test locals-hoisting
+  (let ((root (root *hoist-source*))
+        (query (ts:make-query *python* *hoist-query*)))
+    (flet ((resolve (locals row column)
+             (definition-position
+              (ts:node-local-definition locals (identifier-at root row column)))))
+      ;; Without hoisting, a name is unknown until it has been defined.
+      (let ((locals (ts:analyze-locals query root)))
+        (is (notany #'ts:definition-hoisted-p (ts:locals-definitions locals)))
+        (is (null (resolve locals 0 0)))             ; helper, before its def
+        (is (null (resolve locals 3 11)))            ; later, before its def
+        (is (null (resolve locals 3 21)))            ; v, before its assignment
+        (is (equal '(2 4) (resolve locals 7 0))))    ; helper, afterwards
+      ;; Hoisting the functions makes them visible throughout their scope.
+      (let ((locals (ts:analyze-locals query root :hoist '("function"))))
+        (is (equal '("helper" "later")
+                   (mapcar #'ts:definition-name
+                           (remove-if-not #'ts:definition-hoisted-p
+                                          (ts:locals-definitions locals)))))
+        (is (equal '(2 4) (resolve locals 0 0)))
+        (is (equal '(4 4) (resolve locals 3 11)))
+        (is (null (resolve locals 1 0)))             ; v is a var, not hoisted
+        (is (null (resolve locals 3 21)))
+        (is (equal '(2 4) (resolve locals 7 0)))
+        ;; The uses are recorded with the definition.
+        (is (= 3 (length (ts:definition-references
+                          (ts:node-local-definition locals (identifier-at root 2 4)))))))
+      ;; Hoisting everything.
+      (let ((locals (ts:analyze-locals query root :hoist t)))
+        (is (every #'ts:definition-hoisted-p (ts:locals-definitions locals)))
+        (is (equal '(6 0) (resolve locals 1 0)))
+        (is (equal '(6 0) (resolve locals 3 21))))))
+  ;; A pattern can say so itself.
+  (let* ((root (root *hoist-source*))
+         (locals (ts:analyze-locals
+                  (ts:make-query *python* "
+                    (function_definition) @local.scope
+                    ((function_definition name: (identifier) @local.definition.function)
+                     (#set! local.definition-scope \"parent\")
+                     (#set! local.definition-hoisted))
+                    (assignment left: (identifier) @local.definition.var)
+                    (identifier) @local.reference")
+                  root)))
+    (is (ts:node-local-p locals (identifier-at root 0 0)))
+    (is (not (ts:node-local-p locals (identifier-at root 1 0)))))
+  ;; An earlier definition in the same scope still wins over a hoisted one,
+  ;; and an inner scope is searched before an outer one.
+  (let* ((source (format nil "def f():~%    pass~%f~%def f():~%    pass~%f~%def g():~%    f~%    def f():~%        pass~%"))
+         (root (root source))
+         (locals (ts:analyze-locals (ts:make-query *python* *hoist-query*) root
+                                    :hoist '("function"))))
+    (flet ((resolve (row column)
+             (definition-position
+              (ts:node-local-definition locals (identifier-at root row column)))))
+      (is (equal '(0 4) (resolve 2 0)))
+      (is (equal '(3 4) (resolve 5 0)))
+      (is (equal '(8 8) (resolve 7 4))))))
+
+(python-test highlight-hoisting
+  (let* ((source (format nil "helper()~%def helper():~%    pass~%other()~%"))
+         (highlights "(identifier) @variable
+                      (function_definition name: (identifier) @function)
+                      ((identifier) @variable.global (#is-not? local))")
+         (plain (ts:make-highlighter *python* :highlights highlights
+                                              :locals *hoist-query*))
+         (hoisting (ts:make-highlighter *python* :highlights highlights
+                                                 :locals *hoist-query*
+                                                 :hoist '("function"))))
+    (is (equal '(("helper" "variable.global") ("helper" "function")
+                 ("other" "variable.global"))
+               (highlight plain source)))
+    (is (equal '(("helper" "function") ("helper" "function")
+                 ("other" "variable.global"))
+               (highlight hoisting source)))))
+
+(python-test locals-definition-scope
+  (let ((source (format nil "def f(a):~%    def g():~%        pass~%    g~%g~%f~%")))
+    (flet ((names (query)
+             (multiple-value-bind (locals root) (analyze source query)
+               (list (mapcar #'ts:definition-name
+                             (ts:scope-definitions (ts:locals-root-scope locals)))
+                     (ts:node-local-p locals (identifier-at root 3 4))
+                     (ts:node-local-p locals (identifier-at root 4 0))
+                     (ts:node-local-p locals (identifier-at root 5 0))))))
+      ;; By default a function's name falls into the function's own scope.
+      (is (equal '(() nil nil nil)
+                 (names "(function_definition) @local.scope
+                         (function_definition name: (identifier) @local.definition)
+                         (identifier) @local.reference")))
+      ;; It can be given to the scope outside ...
+      (is (equal '(("f") t nil t)
+                 (names "(function_definition) @local.scope
+                         ((function_definition name: (identifier) @local.definition)
+                          (#set! local.definition-scope \"parent\"))
+                         (identifier) @local.reference")))
+      ;; ... or to the outermost one.
+      (is (equal '(("f" "g") t t t)
+                 (names "(function_definition) @local.scope
+                         ((function_definition name: (identifier) @local.definition)
+                          (#set! local.definition-scope \"global\"))
+                         (identifier) @local.reference"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Folds
+
+(defparameter *folds-source*
+  (format nil "~
+import os
+class A:
+    def f(self):
+        if self:
+            return [
+                1,
+            ]
+    def g(self): pass
+
+x = 1
+"))
+
+(defun fold-list (folds)
+  (mapcar (lambda (fold)
+            (list (ts:node-type (ts:fold-node fold))
+                  (ts:fold-start-row fold) (ts:fold-end-row fold)))
+          folds))
+
+(python-test folds
+  (let ((tree (ts:parse-string *python* *folds-source*))
+        (query (ts:make-query *python* "[(class_definition) (function_definition)
+                                         (if_statement) (list)] @fold")))
+    (let ((folds (ts:tree-folds query tree)))
+      (is (every #'ts:fold-p folds))
+      ;; Outer folds first; g is on one line and makes none.
+      (is (equal '(("class_definition" 1 7) ("function_definition" 2 6)
+                   ("if_statement" 3 6) ("list" 4 6))
+                 (fold-list folds)))
+      (is (search "class_definition, rows 1 to 7" (princ-to-string (first folds)))))
+    ;; Nodes that cover the same lines make one fold, for the outermost.
+    (is (equal '(("if_statement" 3 6) ("block" 4 6))
+               (fold-list (ts:tree-folds
+                           (ts:make-query *python* "(if_statement) @fold (block) @fold.inner
+                                                    (list) @fold")
+                           (find-node (ts:tree-root-node tree) "function_definition")))))
+    (is (equal '(("if_statement" 3 6) ("block" 4 6))
+               (fold-list (ts:tree-folds
+                           (ts:make-query *python* "(list) @fold (block) @fold
+                                                    (if_statement) @fold")
+                           (find-node (ts:tree-root-node tree) "function_definition")))))
+    ;; Part of the document; other captures are not folds.
+    (is (equal '(("list" 4 6))
+               (fold-list (ts:tree-folds (ts:make-query *python* "(list) @fold
+                                                                  (class_definition) @other")
+                                         tree :start-byte 60))))
+    (is (null (ts:tree-folds query (ts:parse-string *python* "x = 1"))))
+    ;; A node that ends at the start of a line does not take that line in.
+    (is (equal '(("module" 0 1))
+               (fold-list (ts:tree-folds (ts:make-query *python* "(module) @fold")
+                                         (ts:parse-string *python*
+                                                          (format nil "a = 1~%b = 2~%"))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Indentation
+
+(defparameter *indents-query*
+  "[(function_definition) (class_definition) (if_statement) (for_statement)
+ (while_statement) (list) (dictionary) (argument_list)] @indent.begin
+[(else_clause) (elif_clause) \")\" \"]\" \"}\"] @indent.branch
+[\")\" \"]\" \"}\"] @indent.end
+(string) @indent.auto
+(comment) @indent.ignore
+(return_statement) @indent.dedent")
+
+(defun indents (source &optional (query *indents-query*) &rest options)
+  (apply #'ts:tree-indents (ts:make-query *python* query)
+         (ts:parse-string *python* source) options))
+
+(defun check-indents (lines &optional (query *indents-query*))
+  "LINES is a list of (level text); check that the text, joined, is given
+those levels."
+  (let ((source (format nil "~{~A~%~}" (mapcar #'second lines))))
+    (is (equal (append (mapcar #'first lines) '(0))
+               (indents source query))
+        "Indentation of~%~A" source)))
+
+(python-test indents
+  (check-indents '((0 "class A:")
+                   (1 "    def f(self):")
+                   (2 "        if a:")
+                   (3 "            x = [")
+                   (4 "                1,")
+                   (4 "                2,")
+                   (3 "            ]")
+                   (2 "        elif b:")
+                   (3 "            pass")
+                   (2 "        else:")
+                   (3 "            y = f(")
+                   (4 "                1)")
+                   (3 "            return y")
+                   (0 "z = {")
+                   (1 "    1: 2,")
+                   (0 "}")
+                   (0 "z")))
+  ;; The levels do not depend on how the text is indented now.
+  (check-indents '((0 "x = f(")
+                   (1 "[")
+                   (2 "          1,")
+                   (2 "2,")
+                   (1 "      ],")
+                   (1 "{")
+                   (2 "3: 4}")
+                   (0 "    )")
+                   (0 "y = 1")))
+  ;; Blank lines go by what is open above them; one after a closing bracket
+  ;; is back out, and one after a return is a level less.
+  (check-indents '((0 "def f():")
+                   (1 "")
+                   (1 "    x = [")
+                   (2 "")
+                   (2 "        1,")
+                   (1 "    ]")
+                   (1 "")
+                   (1 "    return x")
+                   (0 "")
+                   (0 "y = 1")))
+  (is (equal '(0) (indents "")))
+  (is (equal '(0 0) (indents (format nil "~%"))))
+  ;; A line may be left alone, or pinned to the first column.
+  (is (equal '(0 1 nil nil 1 1)
+             (indents (format nil "def f():~%    s = '''~%  text~%'''~%    pass~%"))))
+  (is (equal '(0 1 0 1)
+             (indents (format nil "def f():~%    x = [1,~%  2]~%")
+                      "(function_definition) @indent.begin (list) @indent.ignore")))
+  (is (equal '(0 0 1)
+             (indents (format nil "def f():~%    pass~%")
+                      "(function_definition) @indent.begin (pass_statement) @indent.zero"))))
+
+(python-test indents-options
+  ;; A node on a single line does not indent, unless it is told to.
+  (is (equal '(0 0 0) (indents (format nil "x = [1]~%y~%") "(list) @indent.begin
+                                                          \"]\" @indent.end")))
+  (is (equal '(0 1 0) (indents (format nil "x = [1,~%2]~%") "(list) @indent.begin
+                                                            \"]\" @indent.end")))
+  (is (equal '(0 1) (indents (format nil "def f(): pass~%")
+                             "((function_definition) @indent.begin (#set! indent.immediate))"))
+      "The line after an unfinished definition.")
+  ;; Rows can be picked out.
+  (let ((source (format nil "def f():~%    if a:~%        pass~%    pass~%")))
+    (is (equal '(0 1 2 1 1) (indents source)))
+    (is (equal '(1 2) (indents source *indents-query* :start-row 1 :end-row 3)))
+    (is (equal '(1 1) (indents source *indents-query* :start-row 3 :end-row 99)))
+    (let ((query (ts:make-query *python* *indents-query*))
+          (tree (ts:parse-string *python* source)))
+      (is (= 2 (ts:line-indent query tree 2)))
+      (is (= 0 (ts:line-indent query tree 0)))
+      (is (null (ts:line-indent query tree 99)))
+      ;; A node will do for the tree, and so will another encoding.
+      (is (equal '(0 1 2 1 1)
+                 (ts:tree-indents query (find-node (ts:tree-root-node tree) "block"))))
+      (is (equal '(0 1 2 1 1)
+                 (ts:tree-indents query (ts:parse-string *python* source
+                                                         :encoding :utf-16le))))
+      (is (equal '(0 1 2 1 1)
+                 (ts:tree-indents query (ts:parse-string
+                                         *python*
+                                         (substitute-if #\Tab (lambda (c) (char= c #\Space))
+                                                        source)))))
+      (signals ts:missing-source
+        (ts:tree-indents query (ts:parse-input *python* (chunk-reader source 100)))))))
+
+;;; Updating highlights, at random
+;;;
+;;; A long run of random edits, each followed by an update that is compared
+;;; with highlighting the new text from scratch.
+
+(defparameter *random-snippets*
+  #("x" " " "(" ")" "'" "\"" "#" ":" "= 1" "print" "A" "[" "]" "return "
+    "py('" "')" "a" "\\n" "TODO"
+    #.(format nil "~%") #.(format nil "def f(a):~%    ") #.(format nil "b = a~%")))
+
+(defun random-updates (highlighter source steps seed &key (batch 1))
+  "Returns the number of updates that came out wrong and the fraction of the
+text that was highlighted afresh."
+  (let* ((state (sb-ext:seed-random-state seed))
+         (tree (ts:parse-string *python* source))
+         (spans (ts:highlight-tree highlighter tree))
+         (wrong 0) (fresh 0) (total 0))
+    (dotimes (step steps)
+      (let ((edits '()))
+        (dotimes (k (1+ (random batch state)))
+          (let* ((position (random (1+ (length source)) state))
+                 (delete (min (random 6 state) (- (length source) position)))
+                 (insert (if (zerop (random 4 state))
+                             ""
+                             (aref *random-snippets*
+                                   (random (length *random-snippets*) state)))))
+            (multiple-value-bind (new edit) (edit-source source position delete insert)
+              (ts:tree-edit tree edit)
+              (push edit edits)
+              (setf source new))))
+        (let ((new-tree (ts:parse-string *python* source :old-tree tree)))
+          (multiple-value-bind (new-spans start end ranges)
+              (ts:update-highlights highlighter spans tree new-tree (reverse edits))
+            (declare (ignore start end))
+            (incf fresh (reduce #'+ ranges :key (lambda (range)
+                                                  (- (cdr range) (car range)))))
+            (incf total (length source))
+            (let ((want (ts:highlight-tree highlighter
+                                           (ts:parse-string *python* source))))
+              (unless (and (equal (span-list new-spans) (span-list want))
+                           (equal (mapcar #'ts:span-language new-spans)
+                                  (mapcar #'ts:span-language want)))
+                (incf wrong)))
+            (setf tree new-tree spans new-spans)))))
+    (values wrong (/ fresh (max 1 total)))))
+
+(defparameter *random-source*
+  (format nil "~{~A~}"
+          (loop for i below 12
+                collect (format nil "v~D = py('x = [~D, f(\"s\"), py(\"1 + ~D\")]')  # TODO ~D~%~
+                                     def g~D(a, b):~%    c = a + v~D~%    return c + b~%~
+                                     print(g~D(v~D, 'text ~D'))~%"
+                                i i i i i i i i i))))
+
+(defparameter *random-highlights*
+  "(identifier) @variable (integer) @number (string) @string (comment) @comment
+(escape_sequence) @escape [\"def\" \"return\"] @keyword
+(call function: (identifier) @function)
+(function_definition name: (identifier) @function)
+(parameters (identifier) @variable.parameter)
+((call function: (identifier) @function.builtin) (#eq? @function.builtin \"print\"))
+((identifier) @constant (#match? @constant \"^[A-Z]+$\"))")
+
+(defparameter *self-injection*
+  "((call function: (identifier) @_f
+        arguments: (argument_list (string (string_content) @injection.content)))
+  (#eq? @_f \"py\") (#set! injection.self))")
+
+(python-test update-highlights-at-random
+  (flet ((check (steps seed &rest arguments)
+           (let ((highlighter (apply #'ts:make-highlighter *python*
+                                     (loop for (key value) on arguments by #'cddr
+                                           unless (eq key :batch)
+                                             append (list key value)))))
+             (multiple-value-bind (wrong fraction)
+                 (random-updates highlighter *random-source* steps seed
+                                 :batch (getf arguments :batch 1))
+               (is (zerop wrong) "~D of ~D updates were wrong with ~S"
+                   wrong steps arguments)
+               fraction))))
+    ;; Plain highlighting touches little of the text.
+    (is (< (check 300 1 :highlights *random-highlights*) 1/5))
+    (check 100 2 :highlights *random-highlights* :batch 4)
+    ;; Local names, with and without hoisting.
+    (let ((highlights (concatenate 'string *random-highlights*
+                                   "((identifier) @variable.global (#is-not? local))")))
+      (is (< (check 250 3 :highlights highlights :locals *hoist-query*) 1/2))
+      (check 250 4 :highlights highlights :locals *hoist-query* :hoist t)
+      (check 100 5 :highlights highlights :locals *hoist-query* :hoist '("function")
+                   :batch 3)
+      ;; Injections, nested, alone and with everything else.
+      (is (< (check 250 6 :highlights *random-highlights* :injections *self-injection*)
+             1/2))
+      (check 250 7 :highlights highlights :locals *hoist-query* :hoist '("function")
+                   :injections *self-injection*)
+      (check 100 8 :highlights highlights :locals *hoist-query*
+                   :injections *self-injection* :batch 3)
+      (check 150 9 :highlights *random-highlights*
+                   :injections "((call function: (identifier) @_f
+                                       arguments: (argument_list
+                                                   (string (string_content)
+                                                           @injection.content)))
+                                 (#eq? @_f \"py\") (#set! injection.self)
+                                 (#set! injection.combined))"))
+    ;; Predicates on nodes larger than a token.
+    (check 250 10 :highlights "(string) @string (identifier) @variable
+                               ((string) @string.todo (#match? @string.todo \"TODO\"))
+                               ((comment) @comment.todo (#match? @comment.todo \"TODO\"))
+                               ((function_definition) @function.printing
+                                (#match? @function.printing \"print\"))
+                               ((expression_statement) @statement.py
+                                (#not-match? @statement.py \"py\"))")))
+
+(python-test highlight-remembers
+  ;; The trees of injected text are kept with the tree and used again.
+  (let* ((highlighter (ts:make-highlighter *python*
+                                           :highlights "(integer) @number (string) @string"
+                                           :injections *self-injection*))
+         (source "a = py('1 + 2'); b = py('3')")
+         (tree (ts:parse-string *python* source)))
+    (flet ((layers ()
+             (ts::all-layers (cdr (assoc highlighter (ts::%tree-highlightings tree))))))
+      (ts:highlight-tree highlighter tree :end-byte 10)
+      (is (= 1 (length (layers))))
+      (let ((first (ts::layer-tree (first (layers)))))
+        (ts:highlight-tree highlighter tree)
+        (is (= 2 (length (layers))))
+        (is (member first (mapcar #'ts::layer-tree (layers))))
+        (ts:highlight-tree highlighter tree)
+        (is (= 2 (length (layers)))))
+      ;; After an edit elsewhere the injected tree is the same one, moved.
+      (let ((second (ts::layer-tree (find 25 (layers)
+                                          :key (lambda (layer)
+                                                 (ts:range-start-byte
+                                                  (first (ts::layer-ranges layer)))))))
+            (spans (ts:highlight-tree highlighter tree)))
+        (multiple-value-bind (new edit) (edit-source source 0 1 "long")
+          (ts:tree-edit tree edit)
+          (let* ((new-tree (ts:parse-string *python* new :old-tree tree))
+                 (new-spans (ts:update-highlights highlighter spans tree new-tree edit))
+                 (state (cdr (assoc highlighter (ts::%tree-highlightings new-tree))))
+                 (moved (find 28 (ts::all-layers state)
+                              :key (lambda (layer)
+                                     (ts:range-start-byte
+                                      (first (ts::layer-ranges layer)))))))
+            (is (equal (span-list (ts:highlight-tree highlighter
+                                                     (ts:parse-string *python* new)))
+                       (span-list new-spans)))
+            (is (not (null moved)))
+            (is (eq second (ts::layer-tree moved)))
+            (is (string= "3" (ts:node-text (ts:tree-root-node (ts::layer-tree moved)))))))))
+    ;; A copy of a tree starts with nothing remembered.
+    (is (null (ts::%tree-highlightings (ts:tree-copy tree))))))
+
+(python-test highlight-themes
+  (let* ((highlighter (ts:make-highlighter
+                       *python* :highlights "(integer) @number
+                                             (call function: (identifier) @function.method)"))
+         (tree (ts:parse-string *python* "f(1)"))
+         (escape (code-char 27)))
+    ;; The other terminal theme has styles of its own.
+    (is (string= (format nil "~C[38;5;75mf~C[0m(~C[38;5;173m1~C[0m)"
+                         escape escape escape escape)
+                 (with-output-to-string (stream)
+                   (ts:write-highlighted-ansi highlighter tree :stream stream
+                                              :theme ts:*ansi-theme-256*)))))
+  ;; A stylesheet: general names first, each reaching the names under it.
+  (let ((css (with-output-to-string (stream)
+               (ts:write-highlight-stylesheet
+                :stream stream
+                :theme '(("function.builtin" . "font-weight: bold")
+                         ("function" . "color: blue")
+                         ("comment" . "color: grey"))))))
+    (is (string= (format nil ".ts-function, [class^=\"ts-function-\"] { color: blue; }~%~
+                              .ts-comment, [class^=\"ts-comment-\"] { color: grey; }~%~
+                              .ts-function-builtin, [class^=\"ts-function-builtin-\"] ~
+                              { font-weight: bold; }~%")
+                 css)))
+  (is (search ".hl-keyword, [class^=\"hl-keyword-\"] {"
+              (with-output-to-string (stream)
+                (ts:write-highlight-stylesheet :stream stream :class-prefix "hl-"))))
+  ;; Every theme has a style for the common names.
+  (dolist (theme (list ts:*ansi-theme* ts:*ansi-theme-256* ts:*html-theme*
+                       ts:*html-theme-dark*))
+    (dolist (name '("comment" "string" "number" "keyword" "function" "type"))
+      (is (stringp (cdr (assoc name theme :test #'string=)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Threads
+;;;
+;;; Languages, queries and highlighters are shared between threads; parsers,
+;;; cursors and trees belong to one thread at a time.
+
+(defun in-threads (count function)
+  "Call FUNCTION with a thread number in COUNT threads at once.  Returns the
+list of their results; an error in a thread is returned as its result."
+  (let* ((gate (bt2:make-semaphore))
+         (threads (loop for i below count
+                        collect (let ((i i))
+                                  (bt2:make-thread
+                                   (lambda ()
+                                     (bt2:wait-on-semaphore gate)
+                                     (handler-case (funcall function i)
+                                       (error (condition) condition)))
+                                   :name (format nil "tree-sitter test ~D" i))))))
+    (bt2:signal-semaphore gate :count count)
+    (mapcar #'bt2:join-thread threads)))
+
+(python-test threads-share-languages-and-queries
+  (let* ((query (ts:make-query *python* "((identifier) @id (#match? @id \"^[a-z]+[0-9]$\"))
+                                         (integer) @number"))
+         (highlighter (ts:make-highlighter
+                       *python*
+                       :highlights *random-highlights*
+                       :locals *hoist-query*
+                       :injections *self-injection*))
+         (tags (ts:make-query *python* *tags-query*))
+         (source *random-source*)
+         (expected (let ((tree (ts:parse-string *python* source)))
+                     (list (ts:node-string (ts:tree-root-node tree))
+                           (capture-texts (ts:query-captures query (ts:tree-root-node tree)))
+                           (span-list (ts:highlight-tree highlighter tree))
+                           (tag-list (ts:tree-tags tags tree)))))
+         (results (in-threads
+                   8
+                   (lambda (i)
+                     (declare (ignore i))
+                     (loop repeat 12
+                           always (ts:with-freeing ((parser (ts:make-parser *python*)))
+                                    (let ((tree (ts:parse-string parser source)))
+                                      (equal expected
+                                             (list (ts:node-string (ts:tree-root-node tree))
+                                                   (capture-texts (ts:query-captures query (ts:tree-root-node tree)))
+                                                   (span-list (ts:highlight-tree highlighter tree))
+                                                   (tag-list (ts:tree-tags tags tree)))))))))))
+    (is (equal (make-list 8 :initial-element t) results))))
+
+(python-test threads-copy-trees
+  ;; One tree is not for two threads, but its copies are.
+  (let* ((tree (ts:parse-string *python* *random-source*))
+         (expected (ts:node-string (ts:tree-root-node tree)))
+         (highlighter (ts:make-highlighter *python* :highlights *random-highlights*
+                                                    :injections *self-injection*))
+         (spans (span-list (ts:highlight-tree highlighter tree)))
+         (copies (loop repeat 8 collect (ts:tree-copy tree)))
+         (results (in-threads
+                   8
+                   (lambda (i)
+                     (let ((copy (nth i copies)))
+                       (loop repeat 10
+                             always (and (string= expected
+                                                  (ts:node-string (ts:tree-root-node copy)))
+                                         (equal spans
+                                                (span-list (ts:highlight-tree highlighter
+                                                                              copy))))))))))
+    (is (equal (make-list 8 :initial-element t) results))))
+
+(python-test threads-updates
+  ;; Each thread edits and re-highlights a document of its own, with the
+  ;; highlighter shared.
+  (let* ((highlighter (ts:make-highlighter
+                       *python*
+                       :highlights (concatenate 'string *random-highlights*
+                                                "((identifier) @variable.global (#is-not? local))")
+                       :locals *hoist-query* :hoist '("function")
+                       :injections *self-injection*))
+         (results (in-threads
+                   6
+                   (lambda (i)
+                     (random-updates highlighter *random-source* 40 (+ 100 i))))))
+    (is (equal (make-list 6 :initial-element 0) results))))
+
+(python-test threads-loading-and-registering
+  ;; Loading a language, finding a highlighter and defining predicates from
+  ;; many threads at once.
+  (let ((ts::*highlighters* (make-hash-table :test 'equal))
+        (ts:*query-directories* (list (uiop:pathname-parent-directory-pathname
+                                       (python-query-directory)))))
+    (let ((results (in-threads
+                    8
+                    (lambda (i)
+                      (list (ts:load-language "python")
+                            (ts:find-highlighter "python")
+                            (progn
+                              (eval `(ts:define-predicate ,(format nil "thread-~D?" i)
+                                         (match &rest arguments)
+                                       (declare (ignore match arguments))
+                                       t))
+                              (ts:query-captures
+                               (ts:make-query *python*
+                                              (format nil "((integer) @n (#thread-~D? @n) (#match? @n \"^[0-9]~D*$\"))" i i))
+                               (root "x = 1"))
+                              t))))))
+      (is (every #'listp results) "~S" results)
+      (is (every (lambda (result) (eq *python* (first result))) results))
+      ;; Everyone got the same highlighter: it was loaded once.
+      (is (typep (second (first results)) 'ts:highlighter))
+      (is (every (lambda (result) (eq (second (first results)) (second result)))
+                 results))))
+  (dotimes (i 8)
+    (remhash (format nil "thread-~D?" i) ts:*predicate-handlers*)))
+
+(python-test threads-free
+  ;; Freeing the same objects from many threads at once frees them once.
+  (let* ((objects (loop repeat 200
+                        collect (ts:make-parser *python*)
+                        collect (ts:parse-string *python* "x = 1")
+                        collect (ts:make-query *python* "(integer) @n")))
+         (results (in-threads 8 (lambda (i)
+                                  (declare (ignore i))
+                                  (mapc #'ts:free objects)
+                                  t))))
+    (is (equal (make-list 8 :initial-element t) results))
+    (signals ts:use-after-free (ts:tree-root-node (second objects)))))
+
+(python-test threads-loggers-and-garbage
+  ;; Parsers with loggers come and go in every thread while the collector
+  ;; runs.
+  (let ((results (in-threads
+                  6
+                  (lambda (i)
+                    (let ((messages 0))
+                      (dotimes (k 30)
+                        (let ((parser (ts:make-parser *python*)))
+                          (setf (ts:parser-logger parser)
+                                (lambda (type message)
+                                  (declare (ignore type message))
+                                  (incf messages)))
+                          (ts:parse-string parser "x = [1, 2]")
+                          (when (zerop (mod (+ i k) 7))
+                            (trivial-garbage:gc :full t))))
+                      (plusp messages))))))
+    (is (equal (make-list 6 :initial-element t) results))))
+
+;;; ---------------------------------------------------------------------------
+;;; Predicates in the manner of Neovim
+
+(test lua-patterns
+  (flet ((found (pattern text) (ts::text-matches-lua-pattern-p text pattern)))
+    (is (found "^else" "else:"))
+    (is (not (found "^else" " else")))
+    (is (found "%d+$" "abc123"))
+    (is (not (found "%d+$" "123abc")))
+    (is (found "^%s*%-%-" "  -- note"))
+    ;; A dot is any character at all, and - is the shortest repetition.
+    (is (found "a.-b" (format nil "a~%b")))
+    (is (found "^[%w_]+$" "foo_bar1"))
+    (is (not (found "^[%w_]+$" "foo bar")))
+    (is (found "^[^%s]+$" "abc"))
+    (is (not (found "^[^%s]+$" "a c")))
+    (is (found "%.py$" "x.py"))
+    (is (not (found "%.py$" "xapy")))
+    (is (found "^%u%l+$" "Hello"))
+    (is (not (found "^%u%l+$" "hello")))
+    (is (found "%S" "a"))
+    (is (not (found "^%S" " a")))
+    (is (found "^%x+$" "c0ffee"))
+    (is (not (found "^%x+$" "coffee")))
+    (is (found "^%p$" "!"))
+    (is (not (found "^%p$" "a")))
+    ;; What means something in a regular expression but not in Lua.
+    (is (found "a{2}|" "xa{2}|"))
+    (is (not (found "a{2}|" "aa")))
+    (is (found "x$y" "x$y"))
+    (is (found "a^" "a^"))
+    (is (found "\\d" "a\\d"))
+    ;; Sets.
+    (is (found "^[]]$" "]"))
+    (is (found "^[a%-z]$" "-"))
+    (is (not (found "^[a%-z]$" "m")))
+    (is (found "^[a-c]$" "b"))
+    (is (not (found "^[a-c]$" "d")))
+    (is (found "^[%S]$" "a"))
+    ;; Captures and references to them.
+    (is (found "^(%a+)=%1$" "ab=ab"))
+    (is (not (found "^(%a+)=%1$" "ab=cd")))
+    ;; The end is the very end, not before a last newline.
+    (is (not (found "a$" (format nil "a~%"))))
+    ;; A pattern that cannot be read lets everything through.
+    (is (null (ts::lua-pattern-regex "%b()")))
+    (is (null (ts::lua-pattern-regex "%f[%a]")))
+    (is (found "%b()" "anything"))))
+
+(python-test neovim-predicates
+  (let ((root (root (format nil "def alpha(): pass~%def beta_1(): pass~%x = [alpha, 2]~%"))))
+    (flet ((texts (query)
+             (mapcar #'second
+                     (capture-texts (ts:query-captures (ts:make-query *python* query)
+                                                       root)))))
+      (is (equal '("alpha" "alpha")
+                 (texts "((identifier) @i (#lua-match? @i \"^al\"))")))
+      (is (equal '("beta_1" "x")
+                 (texts "((identifier) @i (#not-lua-match? @i \"^al\"))")))
+      (is (equal '("beta_1") (texts "((identifier) @i (#lua-match? @i \"_%d$\"))")))
+      (is (equal '("alpha" "beta_1" "alpha")
+                 (texts "((identifier) @i (#contains? @i \"lph\" \"eta\"))")))
+      (is (equal '("alpha" "beta_1")
+                 (texts "((identifier) @i (#has-parent? @i function_definition))")))
+      (is (equal '("x" "alpha")
+                 (texts "((identifier) @i (#not-has-parent? @i function_definition))")))
+      (is (equal '("alpha") (texts "((identifier) @i (#has-ancestor? @i list))")))
+      (is (equal '("alpha" "beta_1" "x")
+                 (texts "((identifier) @i (#not-has-ancestor? @i list))")))
+      (is (equal '("x" "alpha")
+                 (texts "((identifier) @i (#has-ancestor? @i assignment list))"))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Indentation that lines up
+
+(defparameter *align-query*
+  "[(function_definition) (if_statement)] @indent.begin
+   ((argument_list) @indent.align
+     (#set! indent.open_delimiter \"(\") (#set! indent.close_delimiter \")\"))
+   ((parameters) @indent.align
+     (#set! indent.open_delimiter \"(\") (#set! indent.close_delimiter \")\"))
+   ((parameters) @indent.align
+     (#lua-match? @indent.align \"[^\\n ]%)$\")
+     (#set! indent.open_delimiter \"(\") (#set! indent.close_delimiter \")\")
+     (#set! indent.avoid_last_matching_next 1))
+   ((list) @indent.align
+     (#set! indent.open_delimiter \"[\") (#set! indent.close_delimiter \"]\")
+     (#set! indent.increment 2))
+   (ERROR \"(\" @indent.align
+     (#set! indent.open_delimiter \"(\") (#set! indent.close_delimiter \")\") . (_))
+   [\")\" \"]\"] @indent.branch")
+
+(defun columns (source &optional (query *align-query*) &rest options)
+  (apply #'indents source query :width 4 options))
+
+(python-test indent-align
+  ;; What follows the opening delimiter sets the column.
+  (is (equal '(0 4 0 0) (columns (format nil "foo(1,~%    2)~%x = 1~%"))))
+  (is (equal '(0 (:column 4) 0 0) (indents (format nil "foo(1,~%    2)~%x = 1~%")
+                                           *align-query*)))
+  (is (equal '(0 12 0) (columns (format nil "result = fn(1,~%2)~%"))))
+  ;; A closing delimiter on a line of its own lines up as well.
+  (is (equal '(0 4 4 0) (columns (format nil "foo(1,~%    2~%    )~%"))))
+  ;; Nothing after the opening delimiter: one level in, and the closing one
+  ;; back out.
+  (is (equal '(0 4 4 0 0 0)
+             (columns (format nil "foo(~%    1,~%    2~%)~%x = 1~%"))))
+  (is (equal '(0 1 1 0 0 0)
+             (indents (format nil "foo(~%    1,~%    2~%)~%x = 1~%") *align-query*)))
+  ;; Lines after the node are not its concern, blank ones included.
+  (is (equal '(0 4 0 0 0 0) (columns (format nil "foo(~%    1~%)~%~%x = 1~%"))))
+  (is (equal '(0 4 0 0) (columns (format nil "foo(1,~%    2)~%~%"))))
+  ;; A blank line inside goes where the next argument would.
+  (is (equal '(0 4 4 0) (columns (format nil "foo(1,~%~%    2)~%"))))
+  ;; Inside other indentation.
+  (is (equal '(0 4 8 4 8 4 4)
+             (columns (format nil "def f():~%    foo(1,~%        2)~%    bar(~%        3~%    )~%"))))
+  ;; indent.increment.
+  (is (equal '(0 6 0) (columns (format nil "x = [1,~%      2]~%"))))
+  ;; One line is no concern of alignment.
+  (is (equal '(0 0 0) (columns (format nil "foo(1, 2)~%bar([3])~%")))))
+
+(python-test indent-align-closing-line
+  ;; The line that closes the parameters is pushed in when it would sit
+  ;; where the body goes.
+  (is (equal '(0 8 4 4) (columns (format nil "def f(~%        a):~%    pass~%"))))
+  ;; That takes the width of a level; without it the property is passed over.
+  (is (equal '(0 1 1 1) (indents (format nil "def f(~%        a):~%    pass~%")
+                                 *align-query*)))
+  ;; Not when it is clear of the body already.
+  (is (equal '(0 6 4 4) (columns (format nil "def f(a,~%      b):~%    pass~%"))))
+  ;; Nor for a closing delimiter on its own line.
+  (is (equal '(0 4 0 4 4) (columns (format nil "def f(~%    a~%):~%    pass~%"))))
+  ;; The earlier lines are not pushed in.
+  (is (equal '(0 4 8 4 4) (columns (format nil "def f(~%    a,~%        b):~%    pass~%")))))
+
+(python-test indent-align-details
+  ;; Without delimiters the node itself stands for both, and nothing says
+  ;; that the line after it is past its end.
+  (is (equal '(0 5 5) (columns (format nil "x = [1,~%     2]~%") "(list) @indent.align")))
+  (is (equal '(0 5 0) (columns (format nil "x = [1,~%     2]~%")
+                               "((list) @indent.align
+                                 (#set! indent.close_delimiter \"]\"))")))
+  ;; Of two patterns for one node the later one in the query counts.
+  (is (equal '(0 7 7)
+             (columns (format nil "x = [1,~%2]~%")
+                      "((list) @indent.align (#set! indent.open_delimiter \"[\"))
+                       ((list) @indent.align (#set! indent.open_delimiter \"[\")
+                                             (#set! indent.increment 3))")))
+  (is (equal '(0 5 5)
+             (columns (format nil "x = [1,~%2]~%")
+                      "((list) @indent.align (#set! indent.open_delimiter \"[\")
+                                             (#set! indent.increment 3))
+                       ((list) @indent.align (#set! indent.open_delimiter \"[\"))")))
+  ;; A predicate chooses between them.
+  (let ((query "((list) @indent.align (#set! indent.open_delimiter \"[\"))
+                ((list) @indent.align (#lua-match? @indent.align \"^%[a\")
+                                      (#set! indent.open_delimiter \"[\")
+                                      (#set! indent.increment 3))"))
+    (is (equal '(0 7 7) (columns (format nil "x = [a,~%2]~%") query)))
+    (is (equal '(0 5 5) (columns (format nil "x = [b,~%2]~%") query))))
+  ;; A delimiter that the node does not have leaves the line alone.
+  (is (equal '(0 0 0)
+             (columns (format nil "x = [1,~%2]~%")
+                      "((list) @indent.align (#set! indent.open_delimiter \"{\"))")))
+  ;; A bracket that was never closed.
+  (is (equal '(0 4) (columns (format nil "foo(1,~%"))))
+  (is (equal '(0 4 4) (columns (format nil "foo(1,~%    2,~%"))))
+  ;; Columns are counted in code units.
+  (let* ((source (format nil "foo(1,~%    2)~%"))
+         (query (ts:make-query *python* *align-query*)))
+    (is (equal '(0 4 0)
+               (ts:tree-indents query (ts:parse-string *python* source
+                                                       :encoding :utf-16le)
+                                :width 4)))
+    (is (equal '(0 4 0)
+               (ts:tree-indents query (ts:parse-string *python* source
+                                                       :encoding :utf-16be)
+                                :width 4)))
+    (is (eql 4 (ts:line-indent query (ts:parse-string *python* source) 1 :width 4)))
+    (is (equal '(:column 4)
+               (ts:line-indent query (ts:parse-string *python* source) 1)))))
+
+(python-test indent-width
+  ;; With a width the levels come out as columns.
+  (let ((source (format nil "class A:~%    def f(self):~%        return [~%            1,~%        ]~%")))
+    (is (equal '(0 1 2 3 2 0) (indents source)))
+    (is (equal '(0 4 8 12 8 0) (indents source *indents-query* :width 4)))
+    (is (equal '(0 2 4 6 4 0) (indents source *indents-query* :width 2)))
+    (is (equal '(4 6) (indents source *indents-query* :width 2 :start-row 2 :end-row 4))))
+  ;; A line to leave alone stays NIL.
+  (is (equal '(0 4 nil nil 4 4)
+             (indents (format nil "def f():~%    s = '''~%  text~%'''~%    pass~%")
+                      *indents-query* :width 4))))
+
+;;; ---------------------------------------------------------------------------
+;;; Text objects
+
+(defparameter *objects-query*
+  "(function_definition body: (block) @function.inner) @function.outer
+   (class_definition body: (block) @class.inner) @class.outer
+   (parameters (identifier) @parameter.inner)
+   ((parameters \",\" @_comma . (identifier) @_name)
+    (#make-range! \"parameter.outer\" @_comma @_name))
+   ((comment) @comment.inner @comment.outer (#offset! @comment.inner 0 2 0 0))
+   (block (_) @statement.outer)
+   (module (import_statement)+ @imports)")
+
+(defparameter *objects-source*
+  (format nil "import a, b, c~%import d~%class K:~%    def m(self, x):   # go~%        return x~%def top(p, q):~%    pass~%"))
+
+(defun objects-fixture ()
+  (values (ts:make-query *python* *objects-query*)
+          (ts:parse-string *python* *objects-source*)))
+
+(defun object-texts (objects tree)
+  (mapcar (lambda (object) (ts:text-object-text object tree)) objects))
+
+(defun at (text &optional (source *objects-source*))
+  (search text source))
+
+(python-test text-objects
+  (multiple-value-bind (query tree) (objects-fixture)
+    (flet ((texts (name &rest options)
+             (object-texts (apply #'ts:tree-text-objects query tree :name name options)
+                           tree)))
+      (is (equal (list (format nil "def m(self, x):   # go~%        return x")
+                       (format nil "def top(p, q):~%    pass"))
+                 (texts "function.outer")))
+      (is (equal '("return x" "pass") (texts "function.inner")))
+      (is (equal (list (format nil "class K:~%    def m(self, x):   # go~%        return x"))
+                 (texts "class.outer")))
+      (is (equal '("self" "x" "p" "q") (texts "parameter.inner")))
+      ;; #make-range! reaches from one capture to another.
+      (is (equal '(", x" ", q") (texts "parameter.outer")))
+      ;; #offset! moves an end.
+      (is (equal '("# go") (texts "comment.outer")))
+      (is (equal '("go") (texts "comment.inner")))
+      ;; Several nodes under one name make one object.
+      (is (equal (list (format nil "import a, b, c~%import d")) (texts "imports")))
+      (is (equal (list (format nil "def m(self, x):   # go~%        return x")
+                       "return x" "pass")
+                 (texts "statement.outer")))
+      ;; Captures whose names begin with an underscore are not objects.
+      (is (null (texts "_comma")))
+      (is (null (texts "no.such")))
+      ;; Several names at once, and all of them.
+      (is (equal '("comment.outer" "comment.inner")
+                 (mapcar #'ts:text-object-name
+                         (ts:tree-text-objects query tree
+                                               :name '("comment.inner" "comment.outer")))))
+      (let ((all (ts:tree-text-objects query tree)))
+        (is (= 18 (length all)))
+        (is (every #'ts:text-object-p all))
+        ;; In the order of the document, outer before inner.
+        (is (equal all (sort (copy-list all)
+                             (lambda (a b)
+                               (or (< (ts:text-object-start-byte a)
+                                      (ts:text-object-start-byte b))
+                                   (and (= (ts:text-object-start-byte a)
+                                           (ts:text-object-start-byte b))
+                                        (> (ts:text-object-end-byte a)
+                                           (ts:text-object-end-byte b))))))))
+        (is (notany (lambda (object) (char= #\_ (char (ts:text-object-name object) 0)))
+                    all)))
+      ;; Part of the document.
+      (is (equal (list (format nil "def top(p, q):~%    pass"))
+                 (texts "function.outer" :start-byte (at "def top"))))
+      (is (equal '("self" "x") (texts "parameter.inner" :end-byte (at "def top"))))
+      ;; A node will do in place of the tree.
+      (is (equal '("return x")
+                 (object-texts (ts:tree-text-objects
+                                query (find-node (ts:tree-root-node tree) "class_definition")
+                                :name "function.inner")
+                               tree))))))
+
+(python-test text-object-details
+  (multiple-value-bind (query tree) (objects-fixture)
+    (flet ((one (name) (first (ts:tree-text-objects query tree :name name))))
+      (let ((function (one "function.outer")))
+        (is (string= "function.outer" (ts:text-object-name function)))
+        (is (= (at "def m") (ts:text-object-start-byte function)))
+        (is (= (+ (at "return x") 8) (ts:text-object-end-byte function)))
+        (is (point= (ts:text-object-start-point function) 3 4))
+        (is (point= (ts:text-object-end-point function) 4 16))
+        (is (string= "function_definition"
+                     (ts:node-type (ts:text-object-node function))))
+        (let ((range (ts:text-object-range function)))
+          (is (= (at "def m") (ts:range-start-byte range)))
+          (is (= (+ (at "return x") 8) (ts:range-end-byte range)))
+          (is (point= (ts:range-start-point range) 3 4)))
+        (is (search "function.outer" (princ-to-string function))))
+      ;; An object of several nodes, or one that was moved, is no one node.
+      (is (null (ts:text-object-node (one "parameter.outer"))))
+      (is (null (ts:text-object-node (one "imports"))))
+      (is (null (ts:text-object-node (one "comment.inner"))))
+      (is (string= "comment" (ts:node-type (ts:text-object-node (one "comment.outer")))))
+      (let ((inner (one "comment.inner")))
+        (is (= (+ 2 (at "# go")) (ts:text-object-start-byte inner)))
+        (is (point= (ts:text-object-start-point inner) 3 24))
+        (is (point= (ts:text-object-end-point inner) 3 26)))))
+  ;; #make-range! with one of its captures missing.
+  (let ((query (ts:make-query *python* "((parameters (identifier) @_first \",\"? @_comma)
+                                         (#make-range! \"first\" @_first @_comma))"))
+        (tree (ts:parse-string *python* "def f(a): pass")))
+    (is (equal '("a") (object-texts (ts:tree-text-objects query tree) tree))))
+  ;; #offset! to another line.
+  (let ((query (ts:make-query *python* "((comment) @next (#offset! @next 1 0 1 0))"))
+        (tree (ts:parse-string *python* (format nil "# ab~%xyzw~%"))))
+    (let ((object (first (ts:tree-text-objects query tree))))
+      (is (string= "xyzw" (ts:text-object-text object tree)))
+      (is (point= (ts:text-object-start-point object) 1 0))
+      (is (point= (ts:text-object-end-point object) 1 4))))
+  ;; The same object found twice is one object.
+  (let ((query (ts:make-query *python* "(integer) @n (integer) @n"))
+        (tree (ts:parse-string *python* "x = 1")))
+    (is (= 1 (length (ts:tree-text-objects query tree)))))
+  ;; Text needs the source.
+  (let ((query (ts:make-query *python* "(integer) @n"))
+        (tree (ts:parse-input *python* (chunk-reader "x = 1" 100))))
+    (let ((object (first (ts:tree-text-objects query tree))))
+      (is (= 4 (ts:text-object-start-byte object)))
+      (signals ts:missing-source (ts:text-object-text object tree))))
+  ;; Bytes, in UTF-16 as well.
+  (let ((query (ts:make-query *python* "(string) @s"))
+        (tree (ts:parse-string *python* "x = 'né'" :encoding :utf-16le)))
+    (let ((object (first (ts:tree-text-objects query tree))))
+      (is (= 8 (ts:text-object-start-byte object)))
+      (is (string= "'né'" (ts:text-object-text object tree))))))
+
+(python-test text-object-at
+  (multiple-value-bind (query tree) (objects-fixture)
+    (flet ((text (object) (and object (ts:text-object-text object tree)))
+           (starts-with (prefix object)
+             (and object
+                  (let ((text (ts:text-object-text object tree)))
+                    (and (>= (length text) (length prefix))
+                         (string= prefix text :end2 (length prefix)))))))
+      ;; The smallest object around a position.
+      (is (starts-with "def m" (ts:text-object-at query tree "function.outer" (at "return"))))
+      (is (starts-with "class K" (ts:text-object-at query tree "class.outer" (at "return"))))
+      (is (starts-with "def m" (ts:text-object-at query tree
+                                                  '("function.outer" "class.outer")
+                                                  (at "return"))))
+      (is (starts-with "class K" (ts:text-object-at query tree
+                                                    '("function.outer" "class.outer")
+                                                    (at "class"))))
+      (is (string= "x" (text (ts:text-object-at query tree "parameter.inner"
+                                                (at "x):")))))
+      ;; From its first byte to its last.
+      (is (starts-with "def top" (ts:text-object-at query tree "function.outer"
+                                                    (at "def top"))))
+      (is (starts-with "def top" (ts:text-object-at query tree "function.outer"
+                                                    (+ 3 (at "pass")))))
+      (is (null (ts:text-object-at query tree "function.outer" (+ 4 (at "pass")))))
+      ;; Nothing there, and the next one in its place.
+      (is (null (ts:text-object-at query tree "function.outer" 0)))
+      (is (starts-with "def m" (ts:text-object-at query tree "function.outer" 0
+                                                  :lookahead t)))
+      (is (null (ts:text-object-at query tree "class.outer" (at "pass") :lookahead t)))
+      (is (null (ts:text-object-at query tree "no.such" 0 :lookahead t)))
+      ;; Past the end of the document.
+      (is (null (ts:text-object-at query tree "function.outer" 10000)))
+      ;; Forwards.
+      (is (starts-with "def m" (ts:next-text-object query tree "function.outer" 0)))
+      (is (starts-with "def top" (ts:next-text-object query tree "function.outer"
+                                                      (at "def m"))))
+      (is (null (ts:next-text-object query tree "function.outer" (at "def top"))))
+      (is (starts-with "def m" (ts:next-text-object query tree "function.outer"
+                                                    (at "def m") :edge :end)))
+      (is (starts-with "def top" (ts:next-text-object query tree "function.outer"
+                                                      (at "def top") :edge :end)))
+      (is (string= "p" (text (ts:next-text-object query tree "parameter.inner"
+                                                  (at "x):")))))
+      ;; Backwards.
+      (is (starts-with "def top" (ts:previous-text-object query tree "function.outer"
+                                                          (length *objects-source*))))
+      (is (starts-with "def m" (ts:previous-text-object query tree "function.outer"
+                                                        (at "def top"))))
+      (is (null (ts:previous-text-object query tree "function.outer" (at "def m"))))
+      (is (starts-with "def m" (ts:previous-text-object query tree "function.outer"
+                                                        (at "pass") :edge :end)))
+      (is (null (ts:previous-text-object query tree "function.outer"
+                                         (at "return") :edge :end)))
+      (is (string= "x" (text (ts:previous-text-object query tree "parameter.inner"
+                                                      (at "p, q")))))
+      (signals error (ts:next-text-object query tree "function.outer" 0 :edge :middle)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Injections on their own
+
+(defun injection-list (injections tree)
+  (mapcar (lambda (injection)
+            (list (ts:injection-language injection)
+                  (ts:injection-text injection tree)))
+          injections))
+
+(python-test injections
+  (let* ((source "ruby('puts 1'); other('x'); ruby('puts 2')")
+         (tree (ts:parse-string *python* source))
+         (query (ts:make-query *python* *ruby-in-python*))
+         (injections (ts:tree-injections query tree)))
+    (is (equal '(("ruby" "puts 1") ("ruby" "puts 2")) (injection-list injections tree)))
+    (is (every #'ts:injection-p injections))
+    (let ((first (first injections)))
+      (is (= (search "puts 1" source) (ts:injection-start-byte first)))
+      (is (= (+ 6 (search "puts 1" source)) (ts:injection-end-byte first)))
+      (is (= 1 (length (ts:injection-ranges first))))
+      (is (typep (first (ts:injection-ranges first)) 'ts:range))
+      (is (not (ts:injection-combined-p first)))
+      (is (search "ruby" (princ-to-string first))))
+    ;; Part of the document, and a node in place of the tree.
+    (is (equal '(("ruby" "puts 2"))
+               (injection-list (ts:tree-injections query tree
+                                                   :start-byte (search "other" source))
+                               tree)))
+    (is (equal '(("ruby" "puts 1"))
+               (injection-list (ts:tree-injections query tree :end-byte 5) tree)))
+    (is (equal '(("ruby" "puts 1"))
+               (injection-list
+                (ts:tree-injections query (ts:node-child (ts:tree-root-node tree) 0))
+                tree)))
+    ;; Nothing to find.
+    (is (null (ts:tree-injections query (ts:parse-string *python* "x = 1"))))))
+
+(python-test injection-languages
+  (flet ((found (query source &rest options)
+           (let ((tree (ts:parse-string *python* source)))
+             (injection-list (apply #'ts:tree-injections
+                                    (ts:make-query *python* query) tree options)
+                             tree))))
+    ;; The language named by a node, as it is and lowered.
+    (let ((pattern "(call arguments: (argument_list
+                      . (string (string_content) @injection.language)
+                      (string (string_content) @injection.content)))"))
+      (is (equal '(("RUBY" "puts 1")) (found pattern "run('RUBY', 'puts 1')")))
+      (is (equal '(("ruby" "puts 1"))
+                 (found (format nil "(~A (#downcase! @injection.language))" pattern)
+                        "run('RUBY', 'puts 1')"))))
+    ;; The language of the document, and the one it is injected into.
+    (is (equal '(("python" "y = 1"))
+               (found "((string (string_content) @injection.content)
+                        (#set! injection.self))"
+                      "x = 'y = 1'")))
+    (let ((pattern "((string (string_content) @injection.content)
+                     (#set! injection.parent))"))
+      (is (equal '(("python" "y = 1")) (found pattern "x = 'y = 1'")))
+      (is (equal '(("html" "y = 1")) (found pattern "x = 'y = 1'" :parent "html"))))
+    ;; No language, no injection.
+    (is (null (found "(string (string_content) @injection.content)" "x = 'y'")))
+    (is (null (found "((string) @s (#set! injection.language \"ruby\"))" "x = 'y'")))
+    ;; The text of the children is left out unless asked for.
+    (is (null (found "((string) @injection.content (#set! injection.language \"ruby\"))"
+                     "x = 'ab'")))
+    (is (equal '(("ruby" "'ab'"))
+               (found "((string) @injection.content
+                        (#set! injection.language \"ruby\")
+                        (#set! injection.include-children))"
+                      "x = 'ab'")))))
+
+(python-test injection-combined
+  (let* ((source (format nil "a = 'x = 1'~%b = 'y = x'~%"))
+         (tree (ts:parse-string *python* source))
+         (query (ts:make-query *python* "((string (string_content) @injection.content)
+                                          (#set! injection.language \"ruby\")
+                                          (#set! injection.combined))"))
+         (injections (ts:tree-injections query tree)))
+    (is (= 1 (length injections)))
+    (let ((injection (first injections)))
+      (is (ts:injection-combined-p injection))
+      (is (= 2 (length (ts:injection-ranges injection))))
+      (is (string= "x = 1y = x" (ts:injection-text injection tree)))
+      (is (= (search "x = 1" source) (ts:injection-start-byte injection)))
+      (is (= (+ 5 (search "y = x" source)) (ts:injection-end-byte injection)))
+      (is (search "2 ranges" (princ-to-string injection))))
+    ;; All of its pieces come with it, whichever part is asked for.
+    (let ((part (ts:tree-injections query tree :start-byte (search "b =" source))))
+      (is (= 1 (length part)))
+      (is (= 2 (length (ts:injection-ranges (first part))))))))
+
+(python-test injection-parse
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      (let* ((source "ruby('puts 1'); x = 2")
+             (tree (ts:parse-string *python* source))
+             (query (ts:make-query *python* *ruby-in-python*))
+             (injection (first (ts:tree-injections query tree)))
+             (injected (ts:parse-injection injection tree)))
+        (is (typep injected 'ts:tree))
+        (is (eq *ruby* (ts:tree-language injected)))
+        (let ((root (ts:tree-root-node injected)))
+          (is (string= "program" (ts:node-type root)))
+          (is (not (ts:node-has-error-p root)))
+          ;; Positions are positions in the document.
+          (let ((integer (find-node root "integer")))
+            (is (= (search "1" source) (ts:node-start-byte integer)))
+            (is (string= "1" (ts:node-text integer)))))
+        ;; The language can be given.
+        (is (eq *ruby* (ts:tree-language
+                        (ts:parse-injection injection tree :language "ruby"))))
+        (is (eq *python* (ts:tree-language
+                          (ts:parse-injection injection tree :language *python*))))
+        ;; A language there is no grammar for.
+        (let ((unknown (first (ts:tree-injections
+                               (ts:make-query *python*
+                                              "((string (string_content) @injection.content)
+                                                (#set! injection.language \"no-such-language\"))")
+                               tree))))
+          (is (string= "no-such-language" (ts:injection-language unknown)))
+          (is (null (ts:parse-injection unknown tree))))
+        ;; Text in several pieces is one tree.
+        (let* ((source (format nil "a = 'x = 1'~%b = 'y = x'~%"))
+               (tree (ts:parse-string *python* source))
+               (combined (first (ts:tree-injections
+                                 (ts:make-query *python*
+                                                "((string (string_content) @injection.content)
+                                                  (#set! injection.language \"ruby\")
+                                                  (#set! injection.combined))")
+                                 tree)))
+               (injected (ts:parse-injection combined tree)))
+          (is (equal '("x" "y" "x")
+                     (mapcar #'second
+                             (capture-texts (ts:query-captures
+                                             (ts:make-query *ruby* "(identifier) @i")
+                                             (ts:tree-root-node injected)))))))
+        ;; The source is needed.
+        (let ((bare (ts:parse-input *python* (chunk-reader source 100))))
+          (signals ts:missing-source
+            (ts:parse-injection (first (ts:tree-injections query bare)) bare))))))
+
+(python-test injection-parse-again
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      (let* ((source "ruby('puts 1 + 2'); x = 3")
+             (query (ts:make-query *python* *ruby-in-python*))
+             (tree (ts:parse-string *python* source))
+             (injected (ts:parse-injection (first (ts:tree-injections query tree)) tree)))
+        (multiple-value-bind (new-source edit)
+            (edit-source source (search "2" source) 1 "40")
+          (ts:tree-edit tree edit)
+          (ts:tree-edit injected edit)
+          (let* ((new-tree (ts:parse-string *python* new-source :old-tree tree))
+                 (injection (first (ts:tree-injections query new-tree)))
+                 (again (ts:parse-injection injection new-tree :old-tree injected))
+                 (fresh (ts:parse-injection injection new-tree)))
+            (is (string= "puts 1 + 40" (ts:injection-text injection new-tree)))
+            (is (equal (ts:node-sexp (ts:tree-root-node fresh))
+                       (ts:node-sexp (ts:tree-root-node again))))
+            (is (equal '("1" "40")
+                       (mapcar #'second
+                               (capture-texts (ts:query-captures
+                                               (ts:make-query *ruby* "(integer) @n")
+                                               (ts:tree-root-node again))))))
+            ;; The old tree was put to use: nothing but the number differs.
+            (is (null (ts:tree-changed-ranges injected again))))))))
+
+(python-test injected-trees
+  (if (null *ruby*)
+      (skip "The Ruby grammar (libtree-sitter-ruby) is not installed.")
+      (let* ((source "ruby('eval \"x = 1\"'); ruby('puts 2')")
+             (tree (ts:parse-string *python* source))
+             (query (ts:make-query *python* *ruby-in-python*))
+             (ruby-query (ts:make-query *ruby* "((string (string_content) @injection.content)
+                                                (#set! injection.language \"python\"))")))
+        (flet ((found (&rest options)
+                 (loop for (injection . injected)
+                         in (apply #'ts:injected-trees query tree options)
+                       collect (list (ts:language-name (ts:tree-language injected))
+                                     (ts:injection-text injection tree)))))
+          ;; One level.
+          (is (equal '(("ruby" "eval \"x = 1\"") ("ruby" "puts 2")) (found)))
+          ;; What is injected into the injected, right after it.
+          (is (equal '(("ruby" "eval \"x = 1\"") ("python" "x = 1") ("ruby" "puts 2"))
+                     (found :queries (lambda (language)
+                                       (and (eq language *ruby*) ruby-query)))))
+          ;; Languages that are not wanted, or not known.
+          (is (null (found :languages (constantly nil))))
+          (is (equal '(("python" "eval \"x = 1\"") ("python" "puts 2"))
+                     (found :languages (constantly *python*))))
+          ;; Part of the document.
+          (is (equal '(("ruby" "puts 2"))
+                     (found :start-byte (search "ruby('puts" source)))))
+        ;; The trees are trees of the document.
+        (let ((inner (cdr (second (ts:injected-trees
+                                   query tree
+                                   :queries (lambda (language)
+                                              (and (eq language *ruby*) ruby-query)))))))
+          (is (eq *python* (ts:tree-language inner)))
+          (is (= (search "x = 1" source)
+                 (ts:node-start-byte (find-node (ts:tree-root-node inner) "identifier"))))))))
+
+(python-test injected-trees-depth
+  ;; A language injected into itself comes to an end.
+  (let* ((query (ts:make-query *python* "((string (string_content) @injection.content)
+                                          (#set! injection.self))"))
+         (source "a = \"b = 'c = 1'\"")
+         (tree (ts:parse-string *python* source)))
+    (flet ((texts (limit)
+             (let ((ts:*injection-depth-limit* limit))
+               (mapcar (lambda (entry) (ts:injection-text (car entry) tree))
+                       (ts:injected-trees query tree :queries (constantly query))))))
+      (is (equal '("b = 'c = 1'" "c = 1") (texts 8)))
+      (is (equal '("b = 'c = 1'" "c = 1") (texts 2)))
+      (is (equal '("b = 'c = 1'") (texts 1))))
+    ;; injection.parent in an injected tree is the language around it.
+    (let ((parent-query (ts:make-query *python*
+                                       "((string (string_content) @injection.content)
+                                         (#set! injection.parent))")))
+      (is (equal '("python" "python")
+                 (mapcar (lambda (entry) (ts:injection-language (car entry)))
+                         (ts:injected-trees query tree
+                                            :queries (constantly parent-query))))))))

@@ -32,6 +32,11 @@
            :documentation "The locals QUERY, or NIL.")
    (injections :initarg :injections :initform nil :reader highlighter-injections
                :documentation "The injections QUERY, or NIL.")
+   (hoist :initarg :hoist :initform nil :reader highlighter-hoist
+          :documentation "Which local definitions are hoisted; see ANALYZE-LOCALS.")
+   (text-patterns :initform '() :reader %text-patterns
+                  :documentation "Indexes of the highlight patterns with a
+predicate that looks at the text of a node.")
    (combined-patterns :initform '() :reader %combined-patterns
                       :documentation "Indexes of the injection patterns that
 say injection.combined."))
@@ -45,19 +50,29 @@ say injection.combined."))
             (highlighter-injections highlighter))))
 
 (defmethod initialize-instance :after ((highlighter highlighter) &key)
+  (let ((query (highlighter-highlights highlighter)))
+    (setf (slot-value highlighter 'text-patterns)
+          (loop for pattern below (query-pattern-count query)
+                when (some (lambda (predicate)
+                             (let ((name (first predicate)))
+                               (not (or (char= #\! (char name (1- (length name))))
+                                        (and (member name '("is?" "is-not?")
+                                                     :test #'string=)
+                                             (equal "local"
+                                                    (find-if #'stringp
+                                                             (rest predicate))))))))
+                           (query-predicates query pattern))
+                  collect pattern)))
   (let ((query (highlighter-injections highlighter)))
     (when query
       (setf (slot-value highlighter 'combined-patterns)
-            (loop for pattern below (query-pattern-count query)
-                  when (find "injection.combined"
-                             (query-property-settings query pattern)
-                             :key #'property-key :test #'string=)
-                    collect pattern)))))
+            (combined-pattern-indexes query)))))
 
-(defun make-highlighter (language &key highlights locals injections)
+(defun make-highlighter (language &key highlights locals injections hoist)
   "A highlighter for LANGUAGE (a LANGUAGE or a language name).  HIGHLIGHTS,
 LOCALS and INJECTIONS are each a QUERY or the source of one; only HIGHLIGHTS
-is required."
+is required.  HOIST says which definitions of the locals query are visible
+throughout their scope, as for ANALYZE-LOCALS."
   (let ((language (ensure-language language)))
     (flet ((query (designator)
              (etypecase designator
@@ -69,7 +84,8 @@ is required."
                      :highlights (or (query highlights)
                                      (error "A highlighter needs a :HIGHLIGHTS query."))
                      :locals (query locals)
-                     :injections (query injections)))))
+                     :injections (query injections)
+                     :hoist hoist))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Finding highlighters
@@ -102,7 +118,45 @@ holds one subdirectory per language.")
     (and (probe-file file)
          (uiop:read-file-string file :external-format :utf-8))))
 
-(defun load-highlighter (language &key directory)
+(define-condition query-file-not-found (tree-sitter-error)
+  ((name :initarg :name :reader query-file-not-found-name)
+   (file :initarg :file :reader query-file-not-found-file)
+   (directories :initarg :directories :reader query-file-not-found-directories))
+  (:report (lambda (c stream)
+             (format stream "No ~A for ~S in ~:[any query directory~;~:*~{~A~^, ~}~]"
+                     (query-file-not-found-file c)
+                     (query-file-not-found-name c)
+                     (mapcar #'uiop:native-namestring
+                             (query-file-not-found-directories c))))))
+
+(defun language-query-directories (language directory)
+  "Where the query files of LANGUAGE may be: DIRECTORY alone if it is given,
+and otherwise the language's subdirectory of each query directory."
+  (if directory
+      (list (uiop:ensure-directory-pathname directory))
+      (mapcar (lambda (root)
+                (merge-pathnames
+                 (make-pathname :directory (list :relative (language-name language)))
+                 (truename root)))
+              (query-directories))))
+
+(defun load-query (language kind &key directory)
+  "The QUERY of the given KIND for LANGUAGE (a LANGUAGE or a language name),
+read from the file KIND.scm: \"tags\", \"folds\", \"indents\", \"locals\" and so
+on.  The file is looked for in DIRECTORY or, without one, in the subdirectory
+named after the language in each of the query directories; see
+*QUERY-DIRECTORIES*.  Signals QUERY-FILE-NOT-FOUND if there is none."
+  (let* ((language (ensure-language language))
+         (candidates (language-query-directories language directory))
+         (source (some (lambda (candidate) (read-query-file candidate kind))
+                       candidates)))
+    (unless source
+      (error 'query-file-not-found :name (language-name language)
+                                   :file (format nil "~A.scm" kind)
+                                   :directories candidates))
+    (make-query language source)))
+
+(defun load-highlighter (language &key directory hoist)
   "Make a highlighter for LANGUAGE (a LANGUAGE or a language name) from query
 files: highlights.scm and, if they exist, locals.scm and injections.scm.  They
 are read from DIRECTORY if it is given, and otherwise from the subdirectory
@@ -111,13 +165,7 @@ named after the language in one of the query directories; see
 highlights.scm."
   (let* ((language (ensure-language language))
          (name (language-name language))
-         (candidates (if directory
-                         (list (uiop:ensure-directory-pathname directory))
-                         (mapcar (lambda (root)
-                                   (merge-pathnames
-                                    (make-pathname :directory (list :relative name))
-                                    (truename root)))
-                                 (query-directories))))
+         (candidates (language-query-directories language directory))
          (found (find-if (lambda (candidate) (read-query-file candidate "highlights"))
                          candidates)))
     (unless found
@@ -125,19 +173,23 @@ highlights.scm."
     (make-highlighter language
                       :highlights (read-query-file found "highlights")
                       :locals (read-query-file found "locals")
-                      :injections (read-query-file found "injections"))))
+                      :injections (read-query-file found "injections")
+                      :hoist hoist)))
 
-(defvar *highlighters* (make-hash-table :test 'equal #+sbcl :synchronized #+sbcl t)
+(defvar *highlighters* (make-hash-table :test 'equal)
   "Highlighters by language name, as registered or found by FIND-HIGHLIGHTER.")
+
+(define-lock *highlighters-lock* "tree-sitter highlighters")
 
 (defun register-highlighter (highlighter &optional name)
   "Make HIGHLIGHTER the one FIND-HIGHLIGHTER returns for NAME, which defaults
 to the name of its language.  Registering under more names gives a language
 aliases, such as \"js\" for JavaScript.  Returns HIGHLIGHTER."
-  (setf (gethash (normalize-language-name
-                  (or name (language-name (highlighter-language highlighter))))
-                 *highlighters*)
-        highlighter))
+  (with-lock (*highlighters-lock*)
+    (setf (gethash (normalize-language-name
+                    (or name (language-name (highlighter-language highlighter))))
+                   *highlighters*)
+          highlighter)))
 
 (defun find-highlighter (name)
   "The highlighter for the language NAME, or NIL if there is none.  One that
@@ -145,9 +197,11 @@ was registered with REGISTER-HIGHLIGHTER is preferred; failing that, the
 language and its query files are loaded and the result is remembered.  This is
 how the languages of injections are found by default."
   (let ((name (normalize-language-name name)))
-    (or (gethash name *highlighters*)
-        (handler-case (register-highlighter (load-highlighter name) name)
-          ((or language-error highlighter-not-found) () nil)))))
+    ;; The lock is held while loading, so that it is done once.
+    (with-lock (*highlighters-lock*)
+      (or (gethash name *highlighters*)
+          (handler-case (register-highlighter (load-highlighter name) name)
+            ((or language-error highlighter-not-found) () nil))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Spans
@@ -280,70 +334,267 @@ only the parts that do not belong to its children."
           (add (node-end-byte node) (node-end-point node)))
         (nreverse ranges))))
 
-(defun collect-injections (highlighter root parent options)
-  "The injections under ROOT, as a list of (HIGHLIGHTER . RANGES) entries,
-one for each piece of text that is to be parsed on its own."
-  (let ((query (highlighter-injections highlighter))
-        (resolver (getf options :injections))
-        (combined (make-hash-table :test 'equal))
-        (entries '())
-        ;; The pieces of a combined injection are needed wherever they are.
-        (everywhere (%combined-patterns highlighter)))
-    (do-query-matches (match query root
-                             :start-byte (and (not everywhere)
-                                              (getf options :start-byte))
-                             :end-byte (and (not everywhere)
-                                            (getf options :end-byte)))
+;;; What is remembered about a tree between one highlighting and the next:
+;;; the analysis of its local names, and the trees of the text injected into
+;;; it, so that neither is worked out again while the tree is the same, and
+;;; so that the injected trees can be parsed incrementally after an edit.
+
+(defstruct (layer (:constructor make-layer (highlighter tree ranges anchor)))
+  "A piece of text in another language: its HIGHLIGHTER, the TREE it was
+parsed into and the RANGEs of the document it is made of.  ANCHOR is a cons
+of the start and end byte of the syntax that makes it an injection: a change
+outside that cannot unmake it."
+  highlighter tree ranges anchor)
+
+(defstruct (highlighting (:constructor make-highlighting (resolver)))
+  resolver
+  (locals nil)
+  (locals-known nil)
+  ;; Layers by the start byte of their first range.
+  (layers (make-hash-table)))
+
+(defun highlighting (tree highlighter resolver)
+  "The HIGHLIGHTING remembered for TREE and HIGHLIGHTER, made anew if there
+is none or if it was for another way of finding injected languages."
+  (let ((entry (assoc highlighter (%tree-highlightings tree))))
+    (cond ((null entry)
+           (let ((state (make-highlighting resolver)))
+             (push (cons highlighter state) (%tree-highlightings tree))
+             state))
+          ((eq resolver (highlighting-resolver (cdr entry)))
+           (cdr entry))
+          (t
+           (let ((state (make-highlighting resolver)))
+             ;; The local names are the same whoever finds the languages.
+             (setf (highlighting-locals state) (highlighting-locals (cdr entry))
+                   (highlighting-locals-known state)
+                   (highlighting-locals-known (cdr entry))
+                   (cdr entry) state))))))
+
+(defun tree-locals (tree highlighter state)
+  "The LOCALS of TREE by the locals query of HIGHLIGHTER, or NIL."
+  (when (highlighter-locals highlighter)
+    (unless (highlighting-locals-known state)
+      (setf (highlighting-locals state)
+            (analyze-locals (highlighter-locals highlighter) (tree-root-node tree)
+                            :hoist (highlighter-hoist highlighter))
+            (highlighting-locals-known state) t))
+    (highlighting-locals state)))
+
+(defun all-layers (state)
+  (let ((layers '()))
+    (maphash (lambda (start found)
+               (declare (ignore start))
+               (setf layers (append found layers)))
+             (highlighting-layers state))
+    layers))
+
+(defun add-layer (state layer)
+  (push layer (gethash (range-start-byte (first (layer-ranges layer)))
+                       (highlighting-layers state)))
+  layer)
+
+(defun same-ranges-p (a b)
+  (and (= (length a) (length b))
+       (every (lambda (x y)
+                (and (= (range-start-byte x) (range-start-byte y))
+                     (= (range-end-byte x) (range-end-byte y))))
+              a b)))
+
+(defun parse-ranges (language tree ranges &optional old-tree)
+  "Parse RANGES of the text of TREE with LANGUAGE.  Returns the new tree, or
+NIL if that cannot be done."
+  (let ((source (or (tree-source tree) (error 'missing-source :tree tree))))
+    (with-freeing ((parser (make-parser language)))
+      (and (ignore-errors (setf (parser-included-ranges parser) ranges) t)
+           (parse-octets parser source :old-tree old-tree
+                                       :encoding (tree-encoding tree))))))
+
+(defun parse-layer (target tree ranges &optional old-tree)
+  "Parse RANGES of the text of TREE with the language of TARGET."
+  (parse-ranges (highlighter-language target) tree ranges old-tree))
+
+(defun ensure-layer (state target tree ranges anchor)
+  "The layer of STATE for RANGES of TREE in the language of TARGET, parsed
+now if it is not there yet.  NIL if it cannot be parsed."
+  (let ((known (find-if (lambda (layer)
+                          (and (eq target (layer-highlighter layer))
+                               (same-ranges-p ranges (layer-ranges layer))))
+                        (gethash (range-start-byte (first ranges))
+                                 (highlighting-layers state)))))
+    (cond (known
+           (setf (layer-anchor known) anchor)
+           known)
+          (t
+           (let ((injected (parse-layer target tree ranges)))
+             (and injected
+                  (add-layer state (make-layer target injected ranges anchor))))))))
+
+;;; Ranges of bytes, as conses of start and end.
+
+(defun normalize-ranges (ranges &optional (limit most-positive-fixnum))
+  "RANGES sorted, with those that touch or overlap joined, the empty ones
+dropped and none reaching past LIMIT."
+  (let ((result '()))
+    (dolist (range (sort (loop for (start . end) in ranges
+                               for to = (min end limit)
+                               when (< start to) collect (cons start to))
+                         #'< :key #'car))
+      (if (and result (<= (car range) (cdr (first result))))
+          (setf (cdr (first result)) (max (cdr (first result)) (cdr range)))
+          (push range result)))
+    (nreverse result)))
+
+(defun in-ranges-p (ranges start end)
+  "True if bytes START to END meet one of RANGES; RANGES of NIL is everything."
+  (or (null ranges)
+      (loop for (from . to) in ranges
+            thereis (and (< start to) (> end from)
+                         t)
+            ;; A node of no length counts where it stands.
+            thereis (and (= start end) (<= from start) (< start to)))))
+
+(defun node-in-ranges-p (ranges node)
+  (in-ranges-p ranges (node-start-byte node) (node-end-byte node)))
+
+(defmacro do-query-ranges ((match query root ranges &rest options) &body body)
+  "Run BODY for each match of QUERY under ROOT that meets RANGES, a list of
+conses of start and end byte, or everywhere if RANGES is NIL."
+  (let ((range (gensym "RANGE")))
+    `(dolist (,range (or ,ranges '((nil . nil))))
+       (do-query-matches (,match ,query ,root
+                                 :start-byte (car ,range)
+                                 :end-byte (cdr ,range)
+                                 ,@options)
+         ,@body))))
+
+(defun combined-pattern-indexes (query)
+  "The indexes of the patterns of the injections QUERY that say
+injection.combined."
+  (loop for pattern below (query-pattern-count query)
+        when (pattern-has-setting-p query pattern "injection.combined")
+          collect pattern))
+
+(defun downcased-language-p (query pattern)
+  "True if the pattern says (#downcase! @injection.language)."
+  (find-if (lambda (predicate)
+             (and (string= "downcase!" (first predicate))
+                  (equal '(:capture "injection.language") (second predicate))))
+           (query-predicates query pattern)))
+
+(defun injection-entries (query root ranges everywhere resolve)
+  "The injections that QUERY finds under ROOT and that meet RANGES, as a list
+of entries (TARGET ANCHOR . RANGES), one for each piece of text that is to be
+parsed on its own.  TARGET is what RESOLVE returns for the language: it is
+called with :SELF, :PARENT or :NAME and, for :NAME, the name of the language;
+an injection for which it returns NIL is left out.  ANCHOR is a cons of the
+start and end byte of the syntax that the query matched.  EVERYWHERE has the
+indexes of the patterns whose pieces are to be combined.  A second value has
+those of the entries that are combined."
+  (let* ((combined (make-hash-table :test 'equal))
+         (touched (make-hash-table :test 'equal))
+         (seen (make-hash-table :test 'equal))
+         (entries '())
+         (combined-entries '())
+         ;; The pieces of a combined injection are needed wherever they are.
+         (query-ranges (if everywhere nil ranges)))
+    (do-query-ranges (match query root query-ranges)
       (let* ((pattern (match-pattern-index match))
              (language-node (match-capture match "injection.language"))
              (setting (pattern-has-setting-p query pattern "injection.language"))
              (target (cond ((pattern-has-setting-p query pattern "injection.self")
-                            highlighter)
+                            (funcall resolve :self nil))
                            ((pattern-has-setting-p query pattern "injection.parent")
-                            (or parent highlighter))
+                            (funcall resolve :parent nil))
                            (language-node
-                            (funcall resolver (node-text language-node)))
+                            (funcall resolve :name
+                                     (if (downcased-language-p query pattern)
+                                         (string-downcase (node-text language-node))
+                                         (node-text language-node))))
                            ((and setting (property-value setting))
-                            (funcall resolver (property-value setting)))))
-             (ranges (loop with include = (pattern-has-setting-p
-                                           query pattern "injection.include-children")
-                           for node in (match-capture-all match "injection.content")
-                           append (content-ranges node include))))
-        (when (and target ranges)
-          (if (pattern-has-setting-p query pattern "injection.combined")
-              (let ((key (cons pattern target)))
+                            (funcall resolve :name (property-value setting)))))
+             (content (loop with include = (pattern-has-setting-p
+                                            query pattern "injection.include-children")
+                            for node in (match-capture-all match "injection.content")
+                            append (content-ranges node include)))
+             ;; The smallest node that holds everything the pattern
+             ;; captured: an edit anywhere in it counts, such as one to the
+             ;; node that names the language.
+             (anchor (let* ((nodes (mapcar #'capture-node (match-captures match)))
+                            (from (reduce #'min nodes :key #'node-start-byte))
+                            (to (reduce #'max nodes :key #'node-end-byte))
+                            (around (node-descendant-for-byte-range root from to)))
+                       (if around
+                           (cons (node-start-byte around) (node-end-byte around))
+                           (cons from to))))
+             (meets (in-ranges-p ranges (car anchor) (cdr anchor))))
+        (when (and content target)
+          (if (member pattern everywhere)
+              (let* ((key (cons pattern target))
+                     (known (gethash key combined)))
                 (setf (gethash key combined)
-                      (append (gethash key combined) ranges)))
-              (push (cons target ranges) entries)))))
-    (maphash (lambda (key ranges)
-               (push (cons (cdr key)
-                           (remove-duplicates
-                            (sort ranges #'< :key #'range-start-byte)
-                            :key #'range-start-byte))
-                     entries))
+                      (if known
+                          (list* (cons (min (car anchor) (car (first known)))
+                                       (max (cdr anchor) (cdr (first known))))
+                                 (append (rest known) content))
+                          (cons anchor content)))
+                (when meets (setf (gethash key touched) t)))
+              (let ((key (list target (range-start-byte (first content))
+                               (range-end-byte (first content)))))
+                (when (and meets (not (gethash key seen)))
+                  (setf (gethash key seen) t)
+                  (push (list* target anchor content) entries)))))))
+    (maphash (lambda (key value)
+               (destructuring-bind (anchor . content) value
+                 ;; The nodes of text in several pieces reach across what
+                 ;; lies between, so that is part of the anchor too.
+                 (let* ((content (remove-duplicates
+                                  (sort content #'< :key #'range-start-byte)
+                                  :key #'range-start-byte))
+                        (anchor (cons (min (car anchor)
+                                           (range-start-byte (first content)))
+                                      (max (cdr anchor)
+                                           (range-end-byte (first (last content)))))))
+                   (when (or (gethash key touched)
+                             (in-ranges-p ranges (car anchor) (cdr anchor)))
+                     (let ((entry (list* (cdr key) anchor content)))
+                       (push entry entries)
+                       (push entry combined-entries))))))
              combined)
-    entries))
+    (values entries combined-entries)))
 
-(defun collect-candidates (highlighter root layer parent options)
-  "The highlight candidates for the tree under ROOT, including those of the
-languages injected into it."
-  (let* ((language (language-name (highlighter-language highlighter)))
-         (locals (and (highlighter-locals highlighter)
-                      (analyze-locals (highlighter-locals highlighter) root)))
+(defun collect-injections (highlighter root parent ranges resolver)
+  "The injections under ROOT that meet RANGES by the injections query of
+HIGHLIGHTER, as entries (HIGHLIGHTER ANCHOR . RANGES); see INJECTION-ENTRIES."
+  (values
+   (injection-entries (highlighter-injections highlighter) root ranges
+                      (%combined-patterns highlighter)
+                      (lambda (kind name)
+                        (ecase kind
+                          (:self highlighter)
+                          (:parent (or parent highlighter))
+                          (:name (funcall resolver name)))))))
+
+(defun collect-candidates (highlighter tree depth parent ranges resolver)
+  "The highlight candidates of TREE that meet RANGES, a list of conses of
+start and end byte or NIL for all of it, including those of the languages
+injected into it."
+  (let* ((root (tree-root-node tree))
+         (language (language-name (highlighter-language highlighter)))
+         (state (highlighting tree highlighter resolver))
+         (locals (tree-locals tree highlighter state))
          (candidates '())
          ;; The highlight given to each definition, to pass on to its uses.
          (definition-names (make-hash-table)))
     (let ((*locals* locals))
-      (do-query-matches (match (highlighter-highlights highlighter) root
-                               :start-byte (getf options :start-byte)
-                               :end-byte (getf options :end-byte))
+      (do-query-ranges (match (highlighter-highlights highlighter) root ranges)
         (dolist (capture (match-captures match))
           (let ((name (capture-name capture))
                 (node (capture-node capture)))
             (when (highlight-name-p name)
               (let ((pattern (match-pattern-index match)))
                 (push (make-candidate (node-start-byte node) (node-end-byte node)
-                                      name language layer pattern)
+                                      name language depth pattern)
                       candidates)
                 (when locals
                   (let ((definition (gethash (node-key node)
@@ -355,72 +606,91 @@ languages injected into it."
                                 (cons pattern name)))))))))))))
     ;; A reference is highlighted like the definition it refers to.
     (when locals
-      (let ((from (or (getf options :start-byte) 0))
-            (to (or (getf options :end-byte) most-positive-fixnum)))
-        (flet ((highlight-of (definition)
-                 ;; A definition outside the part being highlighted has not
-                 ;; been seen; look at it on its own.
-                 (multiple-value-bind (known foundp)
-                     (gethash definition definition-names)
-                   (if foundp
-                       known
-                       (let ((node (definition-node definition))
-                             (best nil))
-                         (let ((*locals* locals))
-                           (do-query-matches (match (highlighter-highlights highlighter)
-                                                    root
-                                                    :start-byte (node-start-byte node)
-                                                    :end-byte (node-end-byte node))
-                             (dolist (capture (match-captures match))
-                               (when (and (highlight-name-p (capture-name capture))
-                                          (node-eq node (capture-node capture))
-                                          (or (null best)
-                                              (>= (match-pattern-index match)
-                                                  (car best))))
-                                 (setf best (cons (match-pattern-index match)
-                                                  (capture-name capture)))))))
-                         (setf (gethash definition definition-names) best))))))
-          (dolist (reference (locals-references locals))
-            (let ((definition (reference-definition reference))
-                  (node (reference-node reference)))
-              (when (and definition
-                         (< (node-start-byte node) to)
-                         (> (node-end-byte node) from)
-                         (not (node-eq node (definition-node definition))))
-                (let ((known (highlight-of definition)))
-                  (when known
-                    (push (make-candidate (node-start-byte node) (node-end-byte node)
-                                          (cdr known) language layer
-                                          most-positive-fixnum)
-                          candidates)))))))))
+      (flet ((highlight-of (definition)
+               (multiple-value-bind (known foundp)
+                   (gethash definition definition-names)
+                 (cond (foundp known)
+                       ((null ranges) nil)
+                       (t
+                        ;; A definition outside the part being highlighted
+                        ;; has not been seen; look at it on its own.
+                        (let ((node (definition-node definition))
+                              (best nil))
+                          (let ((*locals* locals))
+                            (do-query-matches (match (highlighter-highlights highlighter)
+                                                     root
+                                                     :start-byte (node-start-byte node)
+                                                     :end-byte (node-end-byte node))
+                              (dolist (capture (match-captures match))
+                                (when (and (highlight-name-p (capture-name capture))
+                                           (node-eq node (capture-node capture))
+                                           (or (null best)
+                                               (>= (match-pattern-index match)
+                                                   (car best))))
+                                  (setf best (cons (match-pattern-index match)
+                                                   (capture-name capture)))))))
+                          (setf (gethash definition definition-names) best)))))))
+        (dolist (reference (locals-references locals))
+          (let ((definition (reference-definition reference))
+                (node (reference-node reference)))
+            (when (and definition
+                       (node-in-ranges-p ranges node)
+                       (not (node-eq node (definition-node definition))))
+              (let ((known (highlight-of definition)))
+                (when known
+                  (push (make-candidate (node-start-byte node) (node-end-byte node)
+                                        (cdr known) language depth
+                                        most-positive-fixnum)
+                        candidates))))))))
     ;; Text in other languages is parsed on its own and laid on top.
     (when (and (highlighter-injections highlighter)
-               (getf options :injections)
-               (< layer *injection-depth-limit*))
-      (let ((tree (node-tree root)))
-        (unless (tree-source tree)
-          (error 'missing-source :tree tree))
-        (loop for (target . ranges) in (collect-injections highlighter root parent
-                                                           options)
-              do (with-freeing ((parser (make-parser (highlighter-language target))))
-                   (when (ignore-errors
-                          (setf (parser-included-ranges parser) ranges))
-                     (with-freeing ((injected (parse-octets
-                                               parser (tree-source tree)
-                                               :encoding (tree-encoding tree))))
-                       (setf candidates
-                             (nconc (collect-candidates target
-                                                        (tree-root-node injected)
-                                                        (1+ layer) highlighter
-                                                        options)
-                                    candidates))))))))
+               resolver
+               (< depth *injection-depth-limit*))
+      (loop for (target anchor . content) in (collect-injections highlighter root
+                                                                 parent ranges
+                                                                 resolver)
+            for layer = (ensure-layer state target tree content anchor)
+            when layer
+              do (setf candidates
+                       (nconc (collect-candidates target (layer-tree layer)
+                                                  (1+ depth) highlighter
+                                                  ranges resolver)
+                              candidates))))
     candidates))
+
+(defun clip-spans (spans ranges)
+  "The parts of SPANS, which are in order and do not overlap, that lie in
+RANGES, which are likewise."
+  (if (null ranges)
+      spans
+      (let ((result '()))
+        (dolist (span spans)
+          (loop while (and ranges (<= (cdr (first ranges)) (span-start-byte span)))
+                do (pop ranges))
+          (loop for (from . to) in ranges
+                while (< from (span-end-byte span))
+                do (let ((start (max from (span-start-byte span)))
+                         (end (min to (span-end-byte span))))
+                     (when (< start end)
+                       (push (if (and (= start (span-start-byte span))
+                                      (= end (span-end-byte span)))
+                                 span
+                                 (make-highlight-span start end (span-name span)
+                                                      (span-language span)))
+                             result)))))
+        (nreverse result))))
+
+(defun highlight-ranges (highlighter tree ranges resolver)
+  (clip-spans (flatten-candidates
+               (collect-candidates highlighter tree 0 nil ranges resolver)
+               0 most-positive-fixnum)
+              ranges))
 
 (defun highlight-tree (highlighter tree
                        &key (injections #'find-highlighter) start-byte end-byte)
-  "Highlight TREE, a TREE or a node, and return a list of HIGHLIGHT-SPANs in
-document order.  The spans do not overlap; text that has no highlight is not
-covered by any.
+  "Highlight TREE and return a list of HIGHLIGHT-SPANs in document order.
+The spans do not overlap; text that has no highlight is not covered by any.
+TREE may also be a node, to highlight only the text of that node.
 
 Where several highlights apply to the same text, the one for the innermost
 node shows.  When several patterns of the highlights query match one node,
@@ -438,15 +708,24 @@ FIND-HIGHLIGHTER.  Pass NIL to leave injected text alone.
 START-BYTE and END-BYTE limit the result to part of the document, such as
 what is on screen; the spans are clipped to them.
 
+The analysis of local names and the trees of injected text are kept with the
+tree, so highlighting another part of the same tree does not repeat them, and
+UPDATE-HIGHLIGHTS can build on them.  To that end, pass the same function as
+INJECTIONS each time.
+
 The tree must have its source text attached if there are locals or
 injections to work out."
-  (let ((root (if (typep tree 'tree) (tree-root-node tree) tree)))
-    (flatten-candidates
-     (collect-candidates highlighter root 0 nil
-                         (list :injections (and injections (as-function injections))
-                               :start-byte start-byte :end-byte end-byte))
-     (or start-byte 0)
-     (or end-byte most-positive-fixnum))))
+  (let* ((node (if (typep tree 'tree) nil tree))
+         (tree (if node (node-tree node) tree))
+         (limit (node-end-byte (tree-root-node tree)))
+         (start (max (or start-byte 0) (if node (node-start-byte node) 0)))
+         (end (min (or end-byte limit) (if node (node-end-byte node) limit) limit)))
+    (if (and (zerop start) (= end limit) (not node))
+        (highlight-ranges highlighter tree nil
+                          (and injections (as-function injections)))
+        (and (< start end)
+             (highlight-ranges highlighter tree (list (cons start end))
+                               (and injections (as-function injections)))))))
 
 (defun highlight-string (highlighter string &rest options
                          &key injections start-byte end-byte)
@@ -461,8 +740,8 @@ arguments are those of HIGHLIGHT-TREE."
 ;;; Updating spans after an edit
 ;;;
 ;;; After an edit and a reparse, most of a document is highlighted as it was.
-;;; UPDATE-HIGHLIGHTS works out the stretch that may differ, highlights that
-;;; alone, and puts the result between the old spans on either side of it.
+;;; UPDATE-HIGHLIGHTS works out the ranges that may differ, highlights those
+;;; alone, and puts the result among the old spans.
 
 (defun edits-extent (edits)
   "The stretch of the edited document that EDITS, a list of INPUT-EDITs
@@ -493,10 +772,11 @@ document grew."
 (defun token-extent (root position)
   "The start and end of the tokens that touch POSITION, or POSITION twice."
   (let ((start position) (end position)
+        (from (node-start-byte root))
         (limit (node-end-byte root)))
-    (flet ((look (from to)
-             (when (and (<= 0 from) (<= to limit))
-               (let ((node (node-descendant-for-byte-range root from to)))
+    (flet ((look (a b)
+             (when (and (<= from a) (<= b limit))
+               (let ((node (node-descendant-for-byte-range root a b)))
                  (when (and node (zerop (node-child-count node))
                             (not (node-eq node root)))
                    (setf start (min start (node-start-byte node))
@@ -505,49 +785,308 @@ document grew."
       (look position (1+ position)))
     (values start end)))
 
-(defun injections-extent (highlighter root start end)
-  "START and END widened to take in the whole of every injection that
-reaches into them, since a change to injected text may change the
-highlighting of all of it."
-  (let ((query (highlighter-injections highlighter))
-        (everywhere (%combined-patterns highlighter))
-        (pieces (make-hash-table))     ; pattern -> (touched from to)
-        (new-start start) (new-end end))
-    (when query
-      ;; Predicates are left out: one that used to hold may have stopped
-      ;; holding because of the edit, and then the injection is gone.
-      (do-query-matches (match query root
-                               :predicates nil
-                               :start-byte (and (not everywhere) start)
-                               :end-byte (and (not everywhere) (max end (1+ start))))
-        (let ((pattern (match-pattern-index match))
-              ;; An edit to any node of the pattern, such as the one that
-              ;; names the language, counts.
-              (touched (some (lambda (capture)
-                               (let ((node (capture-node capture)))
-                                 (and (<= (node-start-byte node) end)
-                                      (>= (node-end-byte node) start))))
-                             (match-captures match))))
-          (dolist (node (match-capture-all match "injection.content"))
-            (let* ((from (node-start-byte node))
-                   (to (node-end-byte node)))
-              (if (member pattern everywhere)
-                  (let ((entry (or (gethash pattern pieces)
-                                   (setf (gethash pattern pieces)
-                                         (list nil from to)))))
-                    (setf (first entry) (or (first entry) touched)
-                          (second entry) (min (second entry) from)
-                          (third entry) (max (third entry) to)))
-                  (when touched
-                    (setf new-start (min new-start from)
-                          new-end (max new-end to))))))))
-      (maphash (lambda (pattern entry)
-                 (declare (ignore pattern))
-                 (when (first entry)
-                   (setf new-start (min new-start (second entry))
-                         new-end (max new-end (third entry)))))
-               pieces))
-    (values new-start new-end)))
+(defstruct (update (:constructor make-update (edits start end growth old-source
+                                              resolver)))
+  "What UPDATE-HIGHLIGHTS knows about a change: the EDITS, the stretch of
+the new document they replaced, how much the document grew, the text before
+the change and the way injected languages are found."
+  edits start end growth old-source resolver)
+
+(defun widen-to-words (octets start end)
+  "OCTETS with START moved back and END moved on to the nearest space, tab
+or line end, though not by more than a few hundred bytes."
+  (flet ((gap-p (i)
+           (member (aref octets i) '(32 9 10 13 0))))
+    (values octets
+            (loop for i downfrom start above (max 0 (- start 256))
+                  when (gap-p (1- i)) return i
+                  finally (return (max 0 (- start 256))))
+            (loop for i from end below (min (length octets) (+ end 256))
+                  when (gap-p i) return i
+                  finally (return (min (length octets) (+ end 256)))))))
+
+(defun affected-name-p (name encoding haystacks cache)
+  "True if NAME occurs as a word in one of HAYSTACKS, which are lists of a
+vector of octets with a start and an end.  A word is not preceded by a
+letter and not followed by a letter or digit; to err is to say true."
+  (multiple-value-bind (known foundp) (gethash name cache)
+    (if foundp
+        known
+        (setf (gethash name cache)
+              (let* ((needle (babel:string-to-octets name :encoding encoding))
+                     (size (length needle)))
+                (flet ((letter-p (octet)
+                         (or (<= 97 octet 122) (<= 65 octet 90) (= octet 95)
+                             (>= octet 128)))
+                       (digit-p (octet) (<= 48 octet 57)))
+                  (and (plusp size)
+                       (loop for (octets start end) in haystacks
+                             thereis
+                             (loop for at = (search needle octets :start2 start :end2 end)
+                                     then (search needle octets :start2 (1+ at) :end2 end)
+                                   while at
+                                   thereis
+                                   (and (or (= at start)
+                                            (not (letter-p (aref octets (1- at))))
+                                            (not (letter-p (aref needle 0))))
+                                        (or (= (+ at size) end)
+                                            (let ((next (aref octets (+ at size)))
+                                                  (last (aref needle (1- size))))
+                                              (not (and (or (letter-p next) (digit-p next))
+                                                        (or (letter-p last)
+                                                            (digit-p last))))))))))))))))
+
+(defun move-remembered (tree edits)
+  "TREE has been edited with EDITS and is being kept as it is, its text
+having moved but not changed.  Move what is remembered about it to match:
+the trees of the text injected into it, and so on down."
+  (loop for (nil . state) in (%tree-highlightings tree)
+        do ;; The analysis of local names holds nodes at their old places.
+           (setf (highlighting-locals state) nil
+                 (highlighting-locals-known state) nil)
+           (let ((layers (all-layers state)))
+             (clrhash (highlighting-layers state))
+             (dolist (layer layers)
+               (dolist (edit edits)
+                 (tree-edit (layer-tree layer) edit)
+                 (setf (layer-ranges layer)
+                       (mapcar (lambda (range) (range-edit range edit))
+                               (layer-ranges layer)))
+                 ;; Text that was not touched only moves.
+                 (let ((shift (- (input-edit-new-end-byte edit)
+                                 (input-edit-old-end-byte edit)))
+                       (anchor (layer-anchor layer)))
+                   (when (>= (car anchor) (input-edit-old-end-byte edit))
+                     (setf (layer-anchor layer)
+                           (cons (+ (car anchor) shift) (+ (cdr anchor) shift))))))
+               (setf (tree-source (layer-tree layer)) (tree-source tree))
+               (move-remembered (layer-tree layer) edits)
+               (add-layer state layer)))))
+
+(defun update-layer (highlighter old-tree new-tree update depth)
+  "Work out what an edit changed in the highlighting of one tree and of the
+text injected into it.  OLD-TREE is the tree before, already edited, and
+NEW-TREE the tree after.  Brings what is remembered about OLD-TREE over to
+NEW-TREE and returns the ranges of the new document, as conses of start and
+end byte, whose highlighting may have changed."
+  (let* ((root (tree-root-node new-tree))
+         (resolver (update-resolver update))
+         (hull-start (update-start update))
+         (hull-end (update-end update))
+         (dirty '())
+         (state (highlighting new-tree highlighter resolver)))
+    (flet ((dirty (start end)
+             (when (< start end) (push (cons start end) dirty)))
+           (dirty-node (node)
+             (push (cons (node-start-byte node) (node-end-byte node)) dirty)))
+      ;; The text that was replaced, out to the ends of the tokens it touches.
+      (multiple-value-bind (from ignore) (token-extent root hull-start)
+        (declare (ignore ignore))
+        (multiple-value-bind (ignore to) (token-extent root hull-end)
+          (declare (ignore ignore))
+          (if (zerop depth)
+              (dirty (min from hull-start) (max to hull-end (1+ hull-start)))
+              (dirty from to))))
+      ;; And the tokens it touched before, which the edited old tree still
+      ;; has, at the place they are now.
+      (let ((old-root (tree-root-node old-tree)))
+        (multiple-value-bind (from ignore) (token-extent old-root hull-start)
+          (declare (ignore ignore))
+          (multiple-value-bind (ignore to) (token-extent old-root hull-end)
+            (declare (ignore ignore))
+            (dirty from to))))
+      ;; What the parser found to be different.
+      (dolist (range (tree-changed-ranges old-tree new-tree))
+        (dirty (range-start-byte range) (range-end-byte range)))
+      ;; Nodes whose highlight depends on their text, where that changed.
+      (when (%text-patterns highlighter)
+        (do-query-matches (match (highlighter-highlights highlighter) root
+                                 :predicates nil
+                                 :start-byte hull-start
+                                 :end-byte (max hull-end (1+ hull-start)))
+          (when (member (match-pattern-index match) (%text-patterns highlighter))
+            (dolist (capture (match-captures match))
+              (dirty-node (capture-node capture))))))
+      ;; Uses of the local names that the change may have defined or undefined.
+      (when (highlighter-locals highlighter)
+        (let* ((locals (tree-locals new-tree highlighter state))
+               (source (tree-source new-tree))
+               (old-source (update-old-source update))
+               (old-entry (assoc highlighter (%tree-highlightings old-tree)))
+               (old-locals (and old-entry
+                                (highlighting-locals-known (cdr old-entry))
+                                (highlighting-locals (cdr old-entry))))
+               (so-far (normalize-ranges dirty (length source)))
+               (size (reduce #'+ so-far :key (lambda (r) (- (cdr r) (car r)))))
+               (growth (update-growth update))
+               (old-end (- hull-end growth)))
+          (cond
+            ((> (* 2 size) (- (node-end-byte root) (node-start-byte root)))
+             ;; With this much changed there is no point in being exact.
+             (dirty-node root))
+            (old-locals
+             ;; The names whose definitions the change touched, before or
+             ;; after: only the uses of those can have changed their meaning.
+             (let ((names (make-hash-table :test 'equal)))
+               (flet ((touched-p (extent old)
+                        (and extent
+                             (destructuring-bind (from . to) extent
+                               (if (not old)
+                                   (in-ranges-p so-far from to)
+                                   ;; Where the old place is now.
+                                   (cond ((<= to hull-start)
+                                          (in-ranges-p so-far from to))
+                                         ((>= from old-end)
+                                          (in-ranges-p so-far (+ from growth)
+                                                       (+ to growth)))
+                                         (t t)))))))
+                 (dolist (definition (locals-definitions locals))
+                   (when (or (touched-p (definition-extent definition) nil)
+                             (touched-p (definition-value-extent definition) nil))
+                     (setf (gethash (definition-name definition) names) t)))
+                 (dolist (definition (locals-definitions old-locals))
+                   (when (or (touched-p (definition-extent definition) t)
+                             (touched-p (definition-value-extent definition) t))
+                     (setf (gethash (definition-name definition) names) t))))
+               (when (plusp (hash-table-count names))
+                 (dolist (reference (locals-references locals))
+                   (let ((node (reference-node reference)))
+                     (when (and (gethash (reference-name reference) names)
+                                (not (node-in-ranges-p so-far node)))
+                       (dirty-node node)))))))
+            ((null old-source)
+             ;; Nothing is known of how things stood before.
+             (dirty-node root))
+            (t
+             ;; The analysis of the old tree is not to hand, but its text is:
+             ;; go by the words in what was replaced and in what there is
+             ;; now, each widened to whole words, since a name may have lost
+             ;; or gained only a part.
+             (let ((haystacks
+                     (cons (multiple-value-list
+                            (widen-to-words
+                             old-source
+                             (min hull-start (length old-source))
+                             (min (max hull-start old-end) (length old-source))))
+                           (loop for (from . to) in so-far
+                                 collect (multiple-value-list
+                                          (widen-to-words source from to)))))
+                   (cache (make-hash-table :test 'equal))
+                   (encoding (tree-encoding new-tree)))
+               (dolist (reference (locals-references locals))
+                 (let ((node (reference-node reference)))
+                   (when (and (not (node-in-ranges-p so-far node))
+                              (affected-name-p (reference-name reference)
+                                               encoding haystacks cache))
+                     (dirty-node node)))))))))
+      ;; Text in other languages.
+      (when (and (highlighter-injections highlighter)
+                 resolver
+                 (< depth *injection-depth-limit*))
+        (let* ((old-entry (assoc highlighter (%tree-highlightings old-tree)))
+               (known (and old-entry
+                           (eq resolver (highlighting-resolver (cdr old-entry)))))
+               (old-layers (and known (all-layers (cdr old-entry)))))
+          (cond
+            ((not known)
+             ;; Nothing is remembered of how this text was highlighted, so
+             ;; there is no telling what injections it had.
+             (dirty-node root))
+            (t
+             ;; Bring the old layers into the coordinates of the new document.
+             (dolist (layer old-layers)
+               (dolist (edit (update-edits update))
+                 (tree-edit (layer-tree layer) edit)
+                 (setf (layer-ranges layer)
+                       (mapcar (lambda (range) (range-edit range edit))
+                               (layer-ranges layer)))
+                 (let* ((from (input-edit-start-byte edit))
+                        (old-to (input-edit-old-end-byte edit))
+                        (new-to (input-edit-new-end-byte edit))
+                        (shift (- new-to old-to))
+                        (anchor (layer-anchor layer)))
+                   (setf (layer-anchor layer)
+                         (cons (cond ((<= (car anchor) from) (car anchor))
+                                     ((>= (car anchor) old-to) (+ (car anchor) shift))
+                                     (t from))
+                               (cond ((<= (cdr anchor) from) (cdr anchor))
+                                     ((>= (cdr anchor) old-to) (+ (cdr anchor) shift))
+                                     (t new-to)))))))
+             (let* ((here (normalize-ranges dirty))
+                    (entries (collect-injections highlighter root nil here resolver))
+                    (used '()))
+               (flet ((dirty-ranges (ranges)
+                        (dolist (range ranges)
+                          (dirty (range-start-byte range) (range-end-byte range))))
+                      (dirty-extent (ranges)
+                        (dirty (range-start-byte (first ranges))
+                               (range-end-byte (first (last ranges)))))
+                      (touched-p (layer)
+                        (or (in-ranges-p here (car (layer-anchor layer))
+                                         (max (cdr (layer-anchor layer))
+                                              (1+ (car (layer-anchor layer)))))
+                            (some (lambda (range)
+                                    (in-ranges-p here (range-start-byte range)
+                                                 (range-end-byte range)))
+                                  (layer-ranges layer)))))
+                 (loop for (target anchor . content) in entries
+                       do (let ((old (find-if
+                                      (lambda (layer)
+                                        (and (eq target (layer-highlighter layer))
+                                             (not (member layer used))
+                                             (some (lambda (range)
+                                                     (and (< (range-start-byte range)
+                                                             (range-end-byte
+                                                              (first content)))
+                                                          (> (range-end-byte range)
+                                                             (range-start-byte
+                                                              (first content)))))
+                                                   (layer-ranges layer))))
+                                      old-layers)))
+                            (cond
+                              ;; Text in one piece is parsed again from the
+                              ;; tree it had.
+                              ((and old
+                                    (null (rest content))
+                                    (null (rest (layer-ranges old))))
+                               (push old used)
+                               (let ((injected (parse-layer target new-tree content
+                                                            (layer-tree old))))
+                                 (cond (injected
+                                        (unless (same-ranges-p content
+                                                               (layer-ranges old))
+                                          (dirty-ranges content)
+                                          (dirty-ranges (layer-ranges old)))
+                                        (setf dirty
+                                              (nconc (update-layer target
+                                                                   (layer-tree old)
+                                                                   injected update
+                                                                   (1+ depth))
+                                                     dirty))
+                                        (add-layer state
+                                                   (make-layer target injected
+                                                               content anchor)))
+                                       (t
+                                        (dirty-extent content)
+                                        (dirty-extent (layer-ranges old))))))
+                              (t
+                               ;; New here, or in several pieces, whose nodes
+                               ;; reach across what lies between: start again.
+                               (dirty (car anchor) (cdr anchor))
+                               (dirty-extent content)))))
+                 (dolist (layer old-layers)
+                   (unless (member layer used)
+                     (cond ((touched-p layer)
+                            ;; Gone, or to be started again.
+                            (dirty-extent (layer-ranges layer)))
+                           (t
+                            ;; As it was, somewhere else perhaps.
+                            (setf (tree-source (layer-tree layer))
+                                  (tree-source new-tree))
+                            (move-remembered (layer-tree layer)
+                                             (update-edits update))
+                            (add-layer state layer))))))))))))
+    dirty))
 
 (defun update-highlights (highlighter spans old-tree new-tree edits
                           &key (injections #'find-highlighter))
@@ -561,42 +1100,52 @@ the order they were applied.  INJECTIONS is as for HIGHLIGHT-TREE and must be
 what SPANS were made with.
 
 Returns the new list of spans, which shares the unchanged spans at its start
-with SPANS, and as second and third values the start and end byte of the
-stretch of the new document that was highlighted afresh.  Highlights outside
-that stretch are the same as before, though those after it have moved.
+with SPANS.  The further values say what was highlighted afresh: the start
+and the end byte of the part of the new document that holds it all, and the
+list of the ranges themselves, as conses of start and end byte.  Highlights
+outside those ranges are the same as before, though they may have moved.
 
-The stretch covers the edits, the ranges whose syntax changed, the tokens at
-its ends and any injection it touches.  If the highlighter has a locals
-query, it runs to the end of the document, because a change to a definition
-alters the highlighting of the uses that follow.  Not taken into account is
-a predicate that tests the text of a node larger than a token: text edited
-inside such a node, without a change to the syntax, leaves the highlight of
-the rest of that node as it was."
-  (let ((root (tree-root-node new-tree))
-        (edits (if (listp edits) edits (list edits))))
-    (multiple-value-bind (start end growth) (edits-extent edits)
-      ;; What the parser found to be different.
-      (dolist (range (tree-changed-ranges old-tree new-tree))
-        (setf start (min start (range-start-byte range))
-              end (max end (range-end-byte range))))
-      (setf end (min end (node-end-byte root)))
-      ;; The tokens at either end.
-      (let ((from (token-extent root start)))
-        (multiple-value-bind (ignore to) (token-extent root end)
-          (declare (ignore ignore))
-          (setf start (min start from)
-                end (max end to))))
-      (when injections
-        (multiple-value-setq (start end)
-          (injections-extent highlighter root start end)))
-      (let* ((to-the-end (and (highlighter-locals highlighter) t))
-             (old-end (- end growth))
-             (fresh (highlight-tree highlighter new-tree
-                                    :injections injections
-                                    :start-byte start
-                                    :end-byte (if to-the-end nil end)))
-             (result '())
-             (rest-of-old '()))
+The ranges cover the edits, the tokens at their ends, the ranges whose
+syntax changed, the nodes that a predicate of the highlights query tests if
+their text changed, the uses of local names that the change may have defined
+or undefined, and within injected text the same again, the injected trees
+being parsed incrementally as well."
+  (let* ((edits (if (listp edits) edits (list edits)))
+         (resolver (and injections (as-function injections)))
+         (limit (node-end-byte (tree-root-node new-tree))))
+    (multiple-value-bind (hull-start hull-end growth) (edits-extent edits)
+      (setf hull-end (min hull-end limit)
+            hull-start (min hull-start hull-end))
+      (let* ((update (make-update edits hull-start hull-end growth
+                                  (%tree-edited-source old-tree) resolver))
+             (ranges (normalize-ranges
+                      (update-layer highlighter old-tree new-tree update 0)
+                      limit))
+             (fresh (and ranges
+                         (highlight-ranges highlighter new-tree ranges resolver)))
+             (old-end (- hull-end growth))
+             (kept '())
+             (result '()))
+        ;; The old spans, moved to where they are in the new document, less
+        ;; the text that was replaced.
+        (dolist (span spans)
+          (let ((start (span-start-byte span))
+                (end (span-end-byte span)))
+            (cond ((<= end hull-start)
+                   (push span kept))
+                  (t
+                   (when (< start hull-start)
+                     (push (make-highlight-span start hull-start (span-name span)
+                                                (span-language span))
+                           kept))
+                   (when (> end old-end)
+                     (push (make-highlight-span (+ growth (max start old-end))
+                                                (+ growth end)
+                                                (span-name span)
+                                                (span-language span))
+                           kept))))))
+        (setf kept (nreverse kept))
+        ;; Take out what was highlighted afresh, and put the new spans in.
         (flet ((add (span)
                  (let ((last (first result)))
                    (if (and last
@@ -609,34 +1158,25 @@ the rest of that node as it was."
                                                   (span-name span)
                                                   (span-language span)))
                        (push span result)))))
-          ;; The old spans before the stretch ...
-          (loop for rest on spans
-                for span = (first rest)
-                while (< (span-start-byte span) start)
-                do (cond ((<= (span-end-byte span) start)
-                          (push span result))
-                         (t
-                          ;; One that reaches into the stretch is cut short,
-                          ;; and may have a part beyond it as well.
-                          (push (make-highlight-span (span-start-byte span) start
-                                                     (span-name span)
-                                                     (span-language span))
-                                result)
-                          (return (setf rest-of-old rest))))
-                finally (setf rest-of-old rest))
-          ;; ... the new ones for it ...
-          (mapc #'add fresh)
-          ;; ... and the old ones after it, moved.
-          (unless to-the-end
-            (dolist (span rest-of-old)
-              (when (> (span-end-byte span) old-end)
-                (add (make-highlight-span
-                      (+ growth (max old-end (span-start-byte span)))
-                      (+ growth (span-end-byte span))
-                      (span-name span) (span-language span)))))))
+          (let ((gaps (let ((gaps '()) (position 0))
+                        (loop for (from . to) in ranges
+                              do (when (< position from)
+                                   (push (cons position from) gaps))
+                                 (setf position to))
+                        (push (cons position most-positive-fixnum) gaps)
+                        (nreverse gaps))))
+            (let ((old (clip-spans kept gaps)))
+              (loop while (or old fresh)
+                    do (if (and old
+                                (or (null fresh)
+                                    (< (span-start-byte (first old))
+                                       (span-start-byte (first fresh)))))
+                           (add (pop old))
+                           (add (pop fresh)))))))
         (values (nreverse result)
-                start
-                (if to-the-end (node-end-byte root) end))))))
+                (if ranges (car (first ranges)) hull-start)
+                (if ranges (cdr (first (last ranges))) hull-start)
+                ranges)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Rendering
@@ -749,3 +1289,89 @@ arguments are those of HIGHLIGHT-TREE."
                    (t
                     (write-html-escaped text stream))))
            highlighter tree options)))
+
+;;; ---------------------------------------------------------------------------
+;;; Themes
+
+(defparameter *ansi-theme-256*
+  '(("comment" . "38;5;245")
+    ("string" . "38;5;71")
+    ("string.special" . "38;5;73")
+    ("escape" . "38;5;73")
+    ("number" . "38;5;173")
+    ("constant" . "38;5;173")
+    ("constant.builtin" . "1;38;5;173")
+    ("keyword" . "38;5;133")
+    ("operator" . "38;5;246")
+    ("function" . "38;5;68")
+    ("function.builtin" . "1;38;5;68")
+    ("function.method" . "38;5;75")
+    ("constructor" . "38;5;37")
+    ("type" . "38;5;37")
+    ("tag" . "38;5;167")
+    ("attribute" . "38;5;179")
+    ("property" . "38;5;110")
+    ("variable.parameter" . "38;5;180")
+    ("variable.builtin" . "1")
+    ("punctuation.special" . "38;5;167"))
+  "A theme for WRITE-HIGHLIGHTED-ANSI that uses the 256 colour palette.")
+
+(defparameter *html-theme*
+  '(("comment" . "color: #6a737d; font-style: italic")
+    ("string" . "color: #22863a")
+    ("string.special" . "color: #0b7285")
+    ("escape" . "color: #0b7285")
+    ("number" . "color: #b3540a")
+    ("constant" . "color: #b3540a")
+    ("constant.builtin" . "color: #b3540a; font-weight: bold")
+    ("keyword" . "color: #a626a4")
+    ("operator" . "color: #57606a")
+    ("function" . "color: #1f5fbf")
+    ("function.builtin" . "color: #1f5fbf; font-weight: bold")
+    ("constructor" . "color: #0f7b8a")
+    ("type" . "color: #0f7b8a")
+    ("tag" . "color: #c2362f")
+    ("attribute" . "color: #9a6700")
+    ("property" . "color: #3b5b92")
+    ("variable.parameter" . "font-style: italic")
+    ("variable.builtin" . "font-weight: bold")
+    ("punctuation.special" . "color: #c2362f"))
+  "The default theme of WRITE-HIGHLIGHT-STYLESHEET, for a light background:
+an alist from highlight names to CSS declarations.")
+
+(defparameter *html-theme-dark*
+  '(("comment" . "color: #8b949e; font-style: italic")
+    ("string" . "color: #7ee787")
+    ("string.special" . "color: #76e3ea")
+    ("escape" . "color: #76e3ea")
+    ("number" . "color: #ffa657")
+    ("constant" . "color: #ffa657")
+    ("constant.builtin" . "color: #ffa657; font-weight: bold")
+    ("keyword" . "color: #d2a8ff")
+    ("operator" . "color: #a5adb8")
+    ("function" . "color: #79c0ff")
+    ("function.builtin" . "color: #79c0ff; font-weight: bold")
+    ("constructor" . "color: #56d4dd")
+    ("type" . "color: #56d4dd")
+    ("tag" . "color: #ff7b72")
+    ("attribute" . "color: #e3b341")
+    ("property" . "color: #a5c8f0")
+    ("variable.parameter" . "font-style: italic")
+    ("variable.builtin" . "font-weight: bold")
+    ("punctuation.special" . "color: #ff7b72"))
+  "A theme for WRITE-HIGHLIGHT-STYLESHEET for a dark background.")
+
+(defun write-highlight-stylesheet (&key (stream *standard-output*)
+                                     (theme *html-theme*) (class-prefix "ts-"))
+  "Write to STREAM the CSS rules that give the output of
+WRITE-HIGHLIGHTED-HTML the look of THEME, an alist from highlight names to
+CSS declarations; see *HTML-THEME*.  A rule for a name applies to the more
+specific names under it as well, unless they have a rule of their own: the
+one for \"function\" also colours function.builtin.  CLASS-PREFIX must be
+the one given to WRITE-HIGHLIGHTED-HTML."
+  ;; General names first, so that specific ones override them.
+  (dolist (entry (stable-sort (copy-list theme) #'<
+                              :key (lambda (entry) (count #\. (car entry)))))
+    (let ((class (concatenate 'string class-prefix
+                              (substitute #\- #\. (car entry)))))
+      (format stream ".~A, [class^=\"~A-\"] { ~A; }~%" class class (cdr entry)))))

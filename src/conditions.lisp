@@ -89,13 +89,24 @@ pointer of an object like OBJECT.  It must not close over OBJECT."))
     (when pointer
       (trivial-garbage:finalize object (lambda () (funcall destructor pointer))))))
 
+;;; Tables shared by all threads are read and written under a lock.
+
+(defmacro define-lock (name title)
+  `(defvar ,name (bt2:make-recursive-lock :name ,title)))
+
+(defmacro with-lock ((lock) &body body)
+  `(bt2:with-recursive-lock-held (,lock) ,@body))
+
+(define-lock *free-lock* "tree-sitter free")
+
 (defgeneric free (object)
   (:documentation "Release the foreign memory held by OBJECT right now.
-Freeing twice is harmless; using OBJECT afterwards signals USE-AFTER-FREE.")
+Freeing twice is harmless, even from two threads at once; using OBJECT
+afterwards signals USE-AFTER-FREE.")
   (:method ((object foreign-object))
-    (let ((pointer (%pointer object)))
+    (let ((pointer (with-lock (*free-lock*)
+                     (shiftf (%pointer object) nil))))
       (when pointer
-        (setf (%pointer object) nil)
         (trivial-garbage:cancel-finalization object)
         (funcall (destructor object) pointer)))
     (values)))
