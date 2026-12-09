@@ -16,6 +16,9 @@ parsing library, with a small command line driver.
 
 On macOS: `brew install tree-sitter tree-sitter-python libffi`.
 
+On Debian 13 the packaged tree-sitter is too old; `.github/scripts/linux-setup.sh`
+builds the library and the Python and Ruby grammars from source, as CI does.
+
 Grammars are looked for in the directories listed in `TREE_SITTER_LIBDIR`
 (colon separated), in `ts:*library-directories*`, and then in
 `/opt/homebrew/lib`, `/usr/local/lib`, `/opt/local/lib`, `/usr/lib` and
@@ -553,3 +556,7 @@ many positions in one pass of your own if the text is large.
 - **Exit status.** 0 on success, 1 when `parse` found syntax errors (listed
   on standard error), 2 when something else went wrong; with several files,
   the worst of them.
+
+## License
+
+MIT; see [LICENSE](LICENSE).

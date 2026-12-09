@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86-64 (Debian 13, SBCL)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 30
+    steps:
+      - name: Install git
+        run: apt-get update -q && apt-get install -y -q --no-install-recommends git ca-certificates
+      - uses: actions/checkout@v7
+      - name: Install SBCL, tree-sitter, the grammars and ocicl
+        run: .github/scripts/linux-setup.sh
+      - name: Find systems in the checkout
+        run: echo "CL_SOURCE_REGISTRY=(:source-registry (:tree \"$GITHUB_WORKSPACE/\") :ignore-inherited-configuration)" >> "$GITHUB_ENV"
+      - name: Fetch the Lisp dependencies
+        run: make deps
+      - name: Test
+        run: make test
+      - name: Build the driver
+        run: make build
+      - name: Run the driver
+        run: |
+          bin/cl-tree-sitter languages
+          printf 'def f(a):\n    return a\n' > /tmp/sample.py
+          bin/cl-tree-sitter parse --sexp /tmp/sample.py
+          bin/cl-tree-sitter highlight --html /tmp/sample.py
+          bin/cl-tree-sitter tags --json /tmp/sample.py
+
+  macos:
+    name: macOS arm64 (Homebrew, SBCL)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install SBCL, tree-sitter, the grammars and ocicl
+        run: brew install sbcl ocicl libffi tree-sitter tree-sitter-python tree-sitter-ruby
+      - name: Find systems in the checkout
+        run: echo "CL_SOURCE_REGISTRY=(:source-registry (:tree \"$GITHUB_WORKSPACE/\") :ignore-inherited-configuration)" >> "$GITHUB_ENV"
+      - name: Fetch the Lisp dependencies
+        run: make deps
+      - name: Test
+        run: make test
+      - name: Build the driver
+        run: make build
+      - name: Run the driver
+        run: |
+          bin/cl-tree-sitter languages
+          printf 'def f(a):\n    return a\n' > "$RUNNER_TEMP/sample.py"
+          bin/cl-tree-sitter parse --sexp "$RUNNER_TEMP/sample.py"
+          bin/cl-tree-sitter highlight --html "$RUNNER_TEMP/sample.py"
+          bin/cl-tree-sitter tags --json "$RUNNER_TEMP/sample.py"

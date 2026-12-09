@@ -1,4 +1,5 @@
-LISP ?= sbcl --non-interactive
+# ASDF is required explicitly so that this works without a Lisp init file.
+LISP ?= sbcl --non-interactive --eval '(require "asdf")'
 
 .PHONY: all build test deps clean
 
